@@ -9,14 +9,16 @@
 :root{--ink:#1b1b1b;--ink2:#5c5c5c;--line:#e6e2df;--bg:#f6f2ef;--card:#fff;--teal:#3f8f7d;--red:#c0392b;--radius:18px}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;background:var(--bg);color:var(--ink);font-family:"Segoe UI",system-ui,-apple-system,"Noto Kufi Arabic",Tahoma,sans-serif}
-body{font-size:16px;line-height:1.65;padding:0 0 90px}
+body{font-size:16px;line-height:1.65;padding:0 0 90px;overflow-x:hidden}
 header{padding:18px 18px 10px;display:flex;align-items:center;gap:10px}
 .logo{width:38px;height:38px;border-radius:12px;background:var(--ink);color:#fff;display:grid;place-items:center;font-weight:700;font-size:15px}
 header h1{font-size:18px;margin:0;font-weight:700}
 header p{margin:0;font-size:12px;color:var(--ink2)}
-main{padding:0 14px;max-width:720px;margin:0 auto}
+main{padding:0 14px;max-width:760px;margin:0 auto}
 .card{background:var(--card);border-radius:var(--radius);padding:16px;margin:12px 0;box-shadow:0 1px 2px rgba(0,0,0,.05)}
-.card h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+.card h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.card h2 .t{flex:1 1 auto;min-width:0}
+.card>.hint:first-of-type{margin-top:0}
 .step{width:22px;height:22px;border-radius:50%;background:var(--ink);color:#fff;font-size:12px;display:grid;place-items:center;flex:0 0 auto}
 .hint{font-size:13px;color:var(--ink2);margin:8px 0 0}
 button{font-family:inherit;font-size:16px;border:0;border-radius:14px;padding:14px 16px;min-height:50px;width:100%;cursor:pointer}
@@ -4139,9 +4141,9 @@ $("btnNest").onclick = doNest;
     card.className = "card hidden";
     card.id = "c-persp";
     card.innerHTML = `
-      <h2><span class="step">2</span> لقينا التصميم تلقائيًا</h2>
+      <h2><span class="step">2</span> <span class="t">لقينا التصميم تلقائيًا</span></h2>
       <p class="hint" id="perspHint">الأداة حددت حدود التصميم لوحدها. مش محتاج تسحب أي حاجة: راجع الإطار الأخضر واضغط «تمام، فرّد التصميم».</p>
-      <div id="quadWrap" style="position:relative;touch-action:none;user-select:none;-webkit-user-select:none;overscroll-behavior:contain">
+      <div id="quadWrap" style="position:relative;touch-action:none;user-select:none;-webkit-user-select:none;overscroll-behavior:contain;margin-top:18px">
         <canvas id="quadCanvas" style="display:block;border-radius:14px;background:#e9e9e9;margin:0 auto"></canvas>
         <div id="quadHandles"></div>
       </div>
@@ -4152,12 +4154,12 @@ $("btnNest").onclick = doNest;
         <button class="ghost small" id="btnManual">تعديل يدوي</button>
       </div>
       <div class="row" id="zoomRow" style="display:none">
-        <button class="ghost small" id="btnZout">− تصغير</button>
-        <button class="ghost small" id="btnZin">+ تكبير</button>
-        <button class="ghost small" id="btnZreset">إرجاع</button>
+        <button class="ghost small" id="btnZout" style="white-space:nowrap">− تصغير</button>
+        <button class="ghost small" id="btnZin" style="white-space:nowrap">+ تكبير</button>
+        <button class="ghost small" id="btnZreset" style="white-space:nowrap">إرجاع</button>
       </div>
       <div class="row" id="manualRow" style="display:none">
-        <button class="ghost small" id="btnCropDraw">ارسم القص بإيدي</button>
+        <button class="ghost small" id="btnCropDraw" style="white-space:nowrap">ارسم القص بإيدي</button>
       </div>
       <p class="hint" id="cropHint" style="display:none"></p>`;
     const up = $("c-upload");
@@ -4226,8 +4228,8 @@ $("btnNest").onclick = doNest;
 
   function fitView() {
     const im = state.img;
-    const maxW = Math.min(460, Math.max(220, window.innerWidth - 56));
-    const maxH = Math.min(520, Math.max(240, Math.round(window.innerHeight * 0.55)));
+    const maxW = Math.min(560, Math.max(220, window.innerWidth - 56));
+    const maxH = Math.min(660, Math.max(240, Math.round(window.innerHeight * 0.62)));
     view.base = Math.min(maxW / im.width, maxH / im.height, 1.4);
     view.w = Math.max(1, Math.round(im.width * view.base));
     view.h = Math.max(1, Math.round(im.height * view.base));
@@ -4907,7 +4909,7 @@ $("btnNest").onclick = doNest;
     const pct = Math.round(100 * state.union.reduce((a, b) => a + b, 0) / (state.layerW * state.layerH));
     $("workBody").innerHTML = `<div class="pair">
       <figure><div class="thumb"><img src="${state.flat ? state.flat.toDataURL() : ""}"></div><figcaption>بعد الفرد</figcaption></figure>
-      <figure><div class="thumb" style="background:#111"><img id="layerPreview"></div><figcaption>التصميم بألوانه</figcaption></figure>
+      <figure><div class="thumb" style="background:#fff;background-image:linear-gradient(45deg,#e9e9e9 25%,transparent 25%),linear-gradient(-45deg,#e9e9e9 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#e9e9e9 75%),linear-gradient(-45deg,transparent 75%,#e9e9e9 75%);background-size:18px 18px;background-position:0 0,0 9px,9px -9px,-9px 0"><img id="layerPreview"></div><figcaption>التصميم بألوانه</figcaption></figure>
     </div>`;
     $("workHint").textContent = `اتسحب ${pct}% من مساحة المنطقة كحبر، و${state.layers.filter((l) => l.on).length} طبقة لون.`;
     $("c-work").classList.remove("hidden");
