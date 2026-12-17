@@ -4143,8 +4143,8 @@ $("btnNest").onclick = doNest;
     card.innerHTML = `
       <h2><span class="step">2</span> <span class="t">لقينا التصميم تلقائيًا</span></h2>
       <p class="hint" id="perspHint">الأداة حددت حدود التصميم لوحدها. مش محتاج تسحب أي حاجة: راجع الإطار الأخضر واضغط «تمام، فرّد التصميم».</p>
-      <div id="quadWrap" style="position:relative;touch-action:none;user-select:none;-webkit-user-select:none;overscroll-behavior:contain;margin-top:18px">
-        <canvas id="quadCanvas" style="display:block;border-radius:14px;background:#e9e9e9;margin:0 auto"></canvas>
+      <div id="quadWrap" style="position:relative;touch-action:none;user-select:none;-webkit-user-select:none;overscroll-behavior:contain;margin:26px auto 28px;max-width:100%">
+        <canvas id="quadCanvas" style="position:absolute;top:0;left:0;width:100%;height:100%;display:block;border-radius:14px;background:#e9e9e9"></canvas>
         <div id="quadHandles"></div>
       </div>
       <div class="err hidden" id="shotWarn" style="margin-top:10px"></div>
@@ -4235,8 +4235,12 @@ $("btnNest").onclick = doNest;
     view.h = Math.max(1, Math.round(im.height * view.base));
     const c = $("quadCanvas");
     if (c.width !== view.w || c.height !== view.h) { c.width = view.w; c.height = view.h; }
-    c.style.width = view.w + "px";
-    c.style.height = view.h + "px";
+    const wrap = $("quadWrap");
+    if (wrap) {
+      wrap.style.width = view.w + "px";
+      wrap.style.height = view.h + "px";
+      wrap.style.margin = "26px auto 28px";
+    }
     view.s = view.base * view.k;
   }
 
@@ -4299,11 +4303,10 @@ $("btnNest").onclick = doNest;
     box.innerHTML = "";
     if (!QUAD || !MANUAL) return;
     box.style.position = "absolute";
-    box.style.left = "50%";
+    box.style.left = "0";
     box.style.top = "0";
-    box.style.width = view.w + "px";
-    box.style.height = view.h + "px";
-    box.style.marginLeft = (-view.w / 2) + "px";
+    box.style.width = "100%";
+    box.style.height = "100%";
     box.style.pointerEvents = "none";
     QUAD.forEach((p, i) => {
       const d = document.createElement("div");
