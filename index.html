@@ -3608,7 +3608,9 @@ $("btnNest").onclick = doNest;
     const h = Math.round(state.design.hCm * pxPerCm);
     const cx = (G.x0 + G.x1) / 2;
     const cy = G.y0 + (view === "front" ? 0.34 : 0.47) * (G.y1 - G.y0);
-    await drawPrint(g, { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h });
+    const box = { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h };
+    state.mockBox = { view, box, cm: [state.design.wCm, state.design.hCm], geom: { x0: G.x0, x1: G.x1, y0: G.y0, y1: G.y1 }, pxPerCm };
+    await drawPrint(g, box);
     state.mockCanvas = out;
     $("mockPreview").src = out.toDataURL("image/jpeg", 0.92);
     const name = (SWATCHES.find((s) => s.hex.toLowerCase() === HOODIE) || {}).name || HOODIE;
@@ -3683,6 +3685,7 @@ $("btnNest").onclick = doNest;
   }, 250);
   setTimeout(() => { if (typeof state !== "undefined") buildControls(); }, 1500);
   window.__setHoodie = setHoodie;
+  window.__mockBox = () => state.mockBox;
 })();
 
 /* ============ optional halftone (off by default) ============
@@ -3909,25 +3912,205 @@ $("btnNest").onclick = doNest;
     return best;
   }
 
-  function suggestQuad(im) {
-    const b = findDesign(im) || { x: Math.round(im.width * 0.04), y: Math.round(im.height * 0.04),
-      w: Math.round(im.width * 0.92), h: Math.round(im.height * 0.92) };
-    const { mask, w, h } = buildMask(im, b, 22, 3);
+  /* the subject = the biggest connected blob of non-UI colour. On a phone
+     screenshot this is the photo itself, so cropping to it strips the app
+     bars and leaves the garment. */
+  function subjectCropRect(im) {
+    if (!im || !im.width) return null;
+    const S = Math.min(1, 240 / Math.max(im.width, im.height));
+    const w = Math.max(40, Math.round(im.width * S)), h = Math.max(40, Math.round(im.height * S));
+    const c = cv(w, h), g = ctx(c);
+    g.drawImage(im, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data;
+    const n = w * h;
+    const flat = new Uint8ClampedArray(n * 3);
+    for (let i = 0; i < n; i++) { flat[i * 3] = d[i * 4]; flat[i * 3 + 1] = d[i * 4 + 1]; flat[i * 3 + 2] = d[i * 4 + 2]; }
+    const K = 8;
+    const { lab } = kmeans(flat, K, 7);
+    const st = [];
+    for (let k = 0; k < K; k++) st.push({ n: 0, bd: 0 });
+    const bx = Math.max(1, Math.round(w * 0.10)), by = Math.max(1, Math.round(h * 0.10));
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const k = lab[y * w + x], s2 = st[k];
+      s2.n++;
+      if (x < bx || x > w - bx || y < by || y > h - by) s2.bd++;
+    }
+    const bgSet = new Set();
+    st.forEach((s2, k) => { if (s2.n && s2.bd / s2.n > 0.45) bgSet.add(k); });
+    const mask = new Uint8Array(n);
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      const k = lab[i];
+      if (!bgSet.has(k) && st[k].n / n > 0.01) { mask[i] = 1; total++; }
+    }
+    if (total < n * 0.05) return null;
+    const seen = new Uint8Array(n);
+    let best = null;
+    const stack = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      if (!mask[i] || seen[i]) continue;
+      let sp = 0, cnt = 0;
+      let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+      stack[sp++] = i;
+      seen[i] = 1;
+      while (sp) {
+        const p2 = stack[--sp];
+        const px = p2 % w, py = (p2 / w) | 0;
+        cnt++;
+        if (px < x0) x0 = px; if (px > x1) x1 = px;
+        if (py < y0) y0 = py; if (py > y1) y1 = py;
+        if (px > 0 && mask[p2 - 1] && !seen[p2 - 1]) { seen[p2 - 1] = 1; stack[sp++] = p2 - 1; }
+        if (px < w - 1 && mask[p2 + 1] && !seen[p2 + 1]) { seen[p2 + 1] = 1; stack[sp++] = p2 + 1; }
+        if (py > 0 && mask[p2 - w] && !seen[p2 - w]) { seen[p2 - w] = 1; stack[sp++] = p2 - w; }
+        if (py < h - 1 && mask[p2 + w] && !seen[p2 + w]) { seen[p2 + w] = 1; stack[sp++] = p2 + w; }
+      }
+      if (!best || cnt > best.cnt) best = { cnt, x0, y0, x1, y1 };
+    }
+    if (!best || best.cnt < n * 0.05) return null;
+    const pad = 0.02 * Math.max(best.x1 - best.x0, best.y1 - best.y0);
+    const sc = 1 / S;
+    const X = Math.max(0, (best.x0 - pad) * sc), Y = Math.max(0, (best.y0 - pad) * sc);
+    const W = Math.min(im.width - X, (best.x1 - best.x0 + 1 + 2 * pad) * sc);
+    const H = Math.min(im.height - Y, (best.y1 - best.y0 + 1 + 2 * pad) * sc);
+    if (W * H > 0.93 * im.width * im.height) return null;
+    return [X, Y, X + W, Y + H];
+  }
+
+  /* ink = pixels that are neither the garment colour nor the page colour.
+     A shadow keeps the garment hue, so plain saturation separates the print
+     from the folds. Returns points in image pixels. */
+  function inkMask(im) {
+    if (!im || !im.width) return null;
+    const S = Math.min(1, 620 / Math.max(im.width, im.height));
+    const w = Math.max(40, Math.round(im.width * S)), h = Math.max(40, Math.round(im.height * S));
+    const c = cv(w, h), g = ctx(c);
+    g.drawImage(im, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data;
+    const n = w * h;
+    const med = (x0, y0, x1, y1) => {
+      const rs = [], gs = [], bs = [];
+      const step = Math.max(1, Math.round(Math.sqrt(((x1 - x0) * (y1 - y0)) / 4000)));
+      for (let y = y0; y < y1; y += step) for (let x = x0; x < x1; x += step) {
+        const i = (y * w + x) * 4;
+        rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
+      }
+      const q = (a) => { a.sort((p, q2) => p - q2); return a[a.length >> 1] || 0; };
+      return [q(rs), q(gs), q(bs)];
+    };
+    const mx = Math.round(w * 0.3), my = Math.round(h * 0.3);
+    const garment = med(mx, my, w - mx, h - my);
+    const band = Math.max(2, Math.round(Math.min(w, h) * 0.04));
+    const page = med(0, 0, w, band);
+    const mask = new Uint8Array(n);
+    for (let p = 0; p < n; p++) {
+      const i = p * 4;
+      const R = d[i], G = d[i + 1], B = d[i + 2];
+      const mxv = Math.max(R, G, B), mnv = Math.min(R, G, B);
+      const sat = mxv ? (mxv - mnv) / mxv : 0;
+      const dg = Math.abs(R - garment[0]) + Math.abs(G - garment[1]) + Math.abs(B - garment[2]);
+      const dp = Math.abs(R - page[0]) + Math.abs(G - page[1]) + Math.abs(B - page[2]);
+      if (dp < 60) continue;
+      /* a fold is the same hue at lower brightness, a print is a different hue */
+      const kr = R / Math.max(6, garment[0]), kg = G / Math.max(6, garment[1]), kb = B / Math.max(6, garment[2]);
+      const kmax = Math.max(kr, kg, kb), kmin = Math.min(kr, kg, kb);
+      const hueShift = kmax / Math.max(0.02, kmin);
+      if ((sat > 0.10 && dg > 40) || hueShift > 1.55 || kmax > 1.75 || kmax < 0.22) mask[p] = 1;
+    }
+    const seen = new Uint8Array(n);
+    const stack = new Int32Array(n);
+    const comps = [];
+    for (let i = 0; i < n; i++) {
+      if (!mask[i] || seen[i]) continue;
+      let sp = 0, cnt = 0, touch = false;
+      const pix = [];
+      stack[sp++] = i; seen[i] = 1;
+      while (sp) {
+        const p = stack[--sp];
+        const x = p % w, y = (p - x) / w;
+        cnt++;
+        pix.push(p);
+        if (x < 2 || y < 2 || x > w - 3 || y > h - 3) touch = true;
+        if (x > 0 && mask[p - 1] && !seen[p - 1]) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+        if (x < w - 1 && mask[p + 1] && !seen[p + 1]) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+        if (y > 0 && mask[p - w] && !seen[p - w]) { seen[p - w] = 1; stack[sp++] = p - w; }
+        if (y < h - 1 && mask[p + w] && !seen[p + w]) { seen[p + w] = 1; stack[sp++] = p + w; }
+      }
+      comps.push({ cnt, touch, pix });
+    }
+    if (!comps.length) return null;
+    let allCnt = 0;
+    for (const c2 of comps) allCnt += c2.cnt;
+    const solid = comps.filter((c2) => !c2.touch);
+    if (!solid.length) return null;
+    solid.sort((a, b2) => b2.cnt - a.cnt);
+    const top = solid[0];
+    const bb = (c2) => {
+      let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+      for (const p2 of c2.pix) { const x = p2 % w, y = (p2 - x) / w;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      return { x0, y0, x1, y1 };
+    };
+    const med3 = (arr) => { arr.sort((a, b2) => a - b2); return arr[arr.length >> 1] || 0; };
+    const ringIsGarment = (c2) => {
+      const b2 = bb(c2);
+      const m = Math.max(3, Math.round(Math.min(w, h) * 0.012));
+      const rs = [], gs = [], bs = [];
+      for (let y = b2.y0 - m; y <= b2.y1 + m; y++) {
+        if (y < 0 || y >= h) continue;
+        for (let x = b2.x0 - m; x <= b2.x1 + m; x++) {
+          if (x < 0 || x >= w) continue;
+          if (x > b2.x0 + 1 && x < b2.x1 - 1 && y > b2.y0 + 1 && y < b2.y1 - 1) continue;
+          const i2 = (y * w + x) * 4;
+          rs.push(d[i2]); gs.push(d[i2 + 1]); bs.push(d[i2 + 2]);
+        }
+      }
+      if (rs.length < 8) return true;
+      const mr = med3(rs), mg = med3(gs), mb = med3(bs);
+      return Math.abs(mr - garment[0]) + Math.abs(mg - garment[1]) + Math.abs(mb - garment[2]) < 110;
+    };
+    const keep = comps.filter((c2) => {
+      if (c2.cnt < Math.max(3, top.cnt * 0.0002)) return false;
+      if (c2.touch && c2.cnt > allCnt * 0.2) return false;
+      if (c2 !== top && !ringIsGarment(c2)) return false;
+      return true;
+    });
+    let total = 0;
+    for (const c2 of keep) total += c2.cnt;
+    if (total > n * 0.25) return null;
     const pts = [];
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) pts.push([x, y]);
-    if (pts.length < 80) return [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
-    const best = minAreaAngle(pts);
-    const ca0 = Math.cos(best.t), sa0 = Math.sin(best.t);
-    const us = pts.map(([px, py]) => px * ca0 + py * sa0).sort((a, b2) => a - b2);
-    const vs = pts.map(([px, py]) => -px * sa0 + py * ca0).sort((a, b2) => a - b2);
-    const lo = Math.floor(us.length * 0.01), hi = Math.max(lo + 1, Math.ceil(us.length * 0.99) - 1);
-    const pad = 0.05 * Math.max(us[hi] - us[lo], vs[hi] - vs[lo]);
-    best.x0 = us[lo] - pad; best.x1 = us[hi] + pad; best.y0 = vs[lo] - pad; best.y1 = vs[hi] + pad;
-    const ca = Math.cos(best.t), sa = Math.sin(best.t);
-    const un = (u, v) => [u * ca - v * sa, u * sa + v * ca];
-    const sx = b.w / w, sy = b.h / h;
-    return [un(best.x0, best.y0), un(best.x1, best.y0), un(best.x1, best.y1), un(best.x0, best.y1)]
-      .map(([u, v]) => [b.x + u * sx, b.y + v * sy]);
+    const main = [];
+    const sc = 1 / S;
+    for (const c2 of keep) for (const p of c2.pix) {
+      const x = p % w, y = (p - x) / w;
+      const q2 = [x * sc, y * sc];
+      pts.push(q2);
+      if (c2 === top) main.push(q2);
+    }
+    return { pts, main, S, count: total };
+  }
+
+  function suggestQuad(im) {
+    const m = inkMask(im);
+    if (m && m.pts.length >= 60) {
+      let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+      for (const pt of m.pts) {
+        const x = pt[0], y = pt[1];
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+      const pad = 0.16 * Math.max(x1 - x0, y1 - y0);
+      x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad);
+      x1 = Math.min(im.width, x1 + pad); y1 = Math.min(im.height, y1 + pad);
+      if ((x1 - x0) * (y1 - y0) < 0.06 * im.width * im.height) {
+        return [[0, 0], [im.width, 0], [im.width, im.height], [0, im.height]];
+      }
+      return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    }
+    const b = findDesign(im) || { x: 0, y: 0, w: im.width, h: im.height };
+    if (b.w * b.h < 0.06 * im.width * im.height) {
+      return [[0, 0], [im.width, 0], [im.width, im.height], [0, im.height]];
+    }
+    return [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
   }
 
   function convexHull(pts) {
@@ -3940,7 +4123,8 @@ $("btnNest").onclick = doNest;
   }
 
   /* ---------------- the corner card ---------------- */
-  let QUAD = null, CROPMODE = false, view = { scale: 1, w: 0, h: 0 };
+  let QUAD = null, CROPMODE = false, MANUAL = false, SUG = null, DOUBT = false, DRAG = null;
+  let view = { base: 1, k: 1, s: 1, ox: 0, oy: 0, w: 0, h: 0 };
 
   function buildPerspCard() {
     if ($("c-persp")) return;
@@ -3948,30 +4132,109 @@ $("btnNest").onclick = doNest;
     card.className = "card hidden";
     card.id = "c-persp";
     card.innerHTML = `
-      <h2><span class="step">2</span> حدّد أركان التصميم</h2>
-      <p class="hint">اسحب الأربع نقط على أركان منطقة التصميم. ده بيفرد التصميم ويمنع الميل والتشويه.</p>
-      <div id="quadWrap" style="position:relative;touch-action:none;user-select:none">
-        <canvas id="quadCanvas" style="width:100%;display:block;border-radius:14px"></canvas>
+      <h2><span class="step">2</span> لقينا التصميم تلقائيًا</h2>
+      <p class="hint" id="perspHint">الأداة حددت حدود التصميم لوحدها. مش محتاج تسحب أي حاجة: راجع الإطار الأخضر واضغط «تمام، فرّد التصميم».</p>
+      <div id="quadWrap" style="position:relative;touch-action:none;user-select:none;-webkit-user-select:none;overscroll-behavior:contain">
+        <canvas id="quadCanvas" style="display:block;border-radius:14px;background:#e9e9e9;margin:0 auto"></canvas>
         <div id="quadHandles"></div>
       </div>
       <div class="err hidden" id="shotWarn" style="margin-top:10px"></div>
-      <div class="row" style="margin-top:10px">
-        <button class="primary" id="btnWarp">فرّد التصميم</button>
-        <button class="ghost small" id="btnAutoQuad">اقتراح تلقائي</button>
-        <button class="ghost small" id="btnCropMode">قص مستطيل</button>
+      <div class="row" style="margin-top:10px"><button class="primary" id="btnWarp" style="flex:1">تمام، فرّد التصميم</button></div>
+      <div class="row">
+        <button class="ghost small" id="btnCropAuto">قص التصميم تلقائيًا</button>
+        <button class="ghost small" id="btnManual">تعديل يدوي</button>
       </div>
-      <p class="hint" id="cropHint" style="display:none">اسحب مستطيل حوالين الجرافيك بس. الأداة هتقص عليه وتشتغل عليه لوحده.</p>`;
+      <div class="row" id="zoomRow" style="display:none">
+        <button class="ghost small" id="btnZout">− تصغير</button>
+        <button class="ghost small" id="btnZin">+ تكبير</button>
+        <button class="ghost small" id="btnZreset">إرجاع</button>
+      </div>
+      <div class="row" id="manualRow" style="display:none">
+        <button class="ghost small" id="btnCropDraw">ارسم القص بإيدي</button>
+      </div>
+      <p class="hint" id="cropHint" style="display:none"></p>`;
     const up = $("c-upload");
     up.parentNode.insertBefore(card, up.nextSibling);
-    $("btnWarp").onclick = doWarp;
-    $("btnAutoQuad").onclick = () => { const q = suggestQuad(state.img); if (q) { QUAD = q; paintQuad(); } };
-    $("btnCropMode").onclick = () => {
+    $("btnCropAuto").onclick = () => applyAutoCrop();
+    $("btnCropDraw").onclick = () => {
       CROPMODE = !CROPMODE;
-      $("btnCropMode").classList.toggle("primary", CROPMODE);
-      $("cropHint").style.display = CROPMODE ? "block" : "none";
-      if (CROPMODE) QUAD = null;
+      $("btnCropDraw").classList.toggle("primary", CROPMODE);
+      setCropHint(CROPMODE ? "اسحب مستطيل حوالين الجرافيك بس. الصفحة مش هتتحرك وانت بتسحب." : "");
       paintQuad();
     };
+    $("btnManual").onclick = () => setManual(!MANUAL);
+    $("btnZin").onclick = () => zoomBy(1.4);
+    $("btnZout").onclick = () => zoomBy(1 / 1.4);
+    $("btnZreset").onclick = () => { view.k = 1; paintQuad(); };
+    bindPointer();
+  }
+
+  function setCropHint(t) {
+    const h = $("cropHint");
+    if (!h) return;
+    if (!t) { h.style.display = "none"; h.textContent = ""; return; }
+    h.style.display = "block";
+    h.textContent = t;
+  }
+
+  function setManual(on, autoNote) {
+    MANUAL = !!on;
+    const bm = $("btnManual"), zr = $("zoomRow"), mr = $("manualRow");
+    if (bm) bm.textContent = MANUAL ? "إخفاء المقابض" : "تعديل يدوي";
+    if (zr) zr.style.display = MANUAL ? "flex" : "none";
+    if (mr) mr.style.display = MANUAL ? "flex" : "none";
+    if (!MANUAL && CROPMODE) { CROPMODE = false; const bd = $("btnCropDraw"); if (bd) bd.classList.remove("primary"); }
+    if (MANUAL && autoNote) setCropHint("التحديد التلقائي مش واثق فيه ١٠٠٪. اسحب النقط الأربعة على أركان التصميم، وقرّب الصورة بالتكبير لو محتاج.");
+    paintQuad();
+  }
+
+  function zoomBy(f) {
+    view.k = Math.max(0.8, Math.min(6, view.k * f));
+    if (view.k <= 1.001) view.k = 1;
+    paintQuad();
+  }
+
+  /* automatic crop rectangle around the graphic */
+  function autoCropRect() {
+    const im = state.img;
+    if (!im) return null;
+    const sub = subjectCropRect(im);
+    if (sub) return sub;
+    const b = findDesign(im);
+    if (!b || b.w < 24 || b.h < 24) return null;
+    const pad = 0.05 * Math.max(b.w, b.h);
+    const x0 = Math.max(0, b.x - pad), y0 = Math.max(0, b.y - pad);
+    const x1 = Math.min(im.width, b.x + b.w + pad), y1 = Math.min(im.height, b.y + b.h + pad);
+    if ((x1 - x0) * (y1 - y0) > 0.93 * im.width * im.height) return null;
+    return [x0, y0, x1, y1];
+  }
+
+  function applyAutoCrop() {
+    const r = SUG || autoCropRect();
+    if (!r) { setCropHint("التصميم واخد الصورة كلها، مفيش حاجة زيادة تتقص. كمّل عادي."); return false; }
+    const ok = applyCrop(r[0], r[1], r[2], r[3]);
+    if (ok) setCropHint("قصّينا حوالين التصميم تلقائيًا (المستطيل البرتقالي). لو القص غلط، اضغط «تعديل يدوي» وارسم المستطيل بنفسك، أو ابدأ من جديد.");
+    return ok;
+  }
+
+  function fitView() {
+    const im = state.img;
+    const maxW = Math.min(460, Math.max(220, window.innerWidth - 56));
+    const maxH = Math.min(520, Math.max(240, Math.round(window.innerHeight * 0.55)));
+    view.base = Math.min(maxW / im.width, maxH / im.height, 1.4);
+    view.w = Math.max(1, Math.round(im.width * view.base));
+    view.h = Math.max(1, Math.round(im.height * view.base));
+    const c = $("quadCanvas");
+    if (c.width !== view.w || c.height !== view.h) { c.width = view.w; c.height = view.h; }
+    c.style.width = view.w + "px";
+    c.style.height = view.h + "px";
+    view.s = view.base * view.k;
+  }
+
+  function centerView() {
+    const im = state.img;
+    view.ox = (view.w - im.width * view.s) / 2;
+    view.oy = (view.h - im.height * view.s) / 2;
   }
 
   function paintQuad() {
@@ -3979,86 +4242,192 @@ $("btnNest").onclick = doNest;
     if (!im) return;
     const c = $("quadCanvas");
     if (!c) return;
-    const maxW = Math.min(460, window.innerWidth - 60);
-    const scale = Math.min(1, maxW / im.width);
-    c.width = Math.round(im.width * scale);
-    c.height = Math.round(im.height * scale);
-    view = { scale, w: c.width, h: c.height };
+    fitView();
+    if (view.k <= 1.001) centerView();
     const g = ctx(c);
-    g.drawImage(im, 0, 0, c.width, c.height);
+    g.clearRect(0, 0, c.width, c.height);
+    g.fillStyle = "#e9e9e9";
+    g.fillRect(0, 0, c.width, c.height);
+    g.imageSmoothingQuality = "high";
+    g.drawImage(im, view.ox, view.oy, im.width * view.s, im.height * view.s);
+    if (SUG && !CROPMODE) {
+      const s0 = SUG;
+      g.save();
+      g.setLineDash([7, 5]);
+      g.lineWidth = 2;
+      g.strokeStyle = "rgba(230,126,34,0.95)";
+      g.strokeRect(view.ox + s0[0] * view.s, view.oy + s0[1] * view.s, (s0[2] - s0[0]) * view.s, (s0[3] - s0[1]) * view.s);
+      g.restore();
+    }
     if (QUAD) {
       g.save();
-      g.strokeStyle = "rgba(0,200,120,0.95)";
-      g.lineWidth = 2;
+      g.lineWidth = 2.5;
+      g.strokeStyle = "rgba(0,190,115,0.95)";
       g.beginPath();
-      QUAD.forEach(([x, y], i) => { const X = x * scale, Y = y * scale; i ? g.lineTo(X, Y) : g.moveTo(X, Y); });
+      QUAD.forEach(([x, y], i) => { const X = view.ox + x * view.s, Y = view.oy + y * view.s; i ? g.lineTo(X, Y) : g.moveTo(X, Y); });
       g.closePath();
       g.stroke();
+      if (!MANUAL) {
+        g.fillStyle = "rgba(0,190,115,0.95)";
+        QUAD.forEach(([x, y]) => { g.beginPath(); g.arc(view.ox + x * view.s, view.oy + y * view.s, 4, 0, 7); g.fill(); });
+      }
+      g.restore();
+    }
+    if (CROPMODE && DRAG) {
+      const [a, b2] = DRAG;
+      g.save();
+      g.fillStyle = "rgba(0,190,115,0.16)";
+      g.strokeStyle = "rgba(0,190,115,0.95)";
+      g.lineWidth = 2;
+      const X = view.ox + Math.min(a[0], b2[0]) * view.s, Y = view.oy + Math.min(a[1], b2[1]) * view.s;
+      const W = Math.abs(b2[0] - a[0]) * view.s, H = Math.abs(b2[1] - a[1]) * view.s;
+      g.fillRect(X, Y, W, H);
+      g.strokeRect(X, Y, W, H);
       g.restore();
     }
     const box = $("quadHandles");
+    if (!box) return;
     box.innerHTML = "";
-    if (!QUAD) return;
+    if (!QUAD || !MANUAL) return;
+    box.style.position = "absolute";
+    box.style.left = "50%";
+    box.style.top = "0";
+    box.style.width = view.w + "px";
+    box.style.height = view.h + "px";
+    box.style.marginLeft = (-view.w / 2) + "px";
+    box.style.pointerEvents = "none";
     QUAD.forEach((p, i) => {
       const d = document.createElement("div");
-      d.style.cssText = `position:absolute;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;
-        background:rgba(0,200,120,0.9);border:3px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.4);left:${p[0]*scale}px;top:${p[1]*scale}px`;
+      d.style.cssText = `position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px;border-radius:50%;
+        background:rgba(0,190,115,0.28);border:3px solid rgba(0,190,115,0.95);box-shadow:0 1px 6px rgba(0,0,0,.35);
+        pointer-events:auto;touch-action:none;left:${view.ox + p[0] * view.s}px;top:${view.oy + p[1] * view.s}px`;
+      const dot = document.createElement("div");
+      dot.style.cssText = "position:absolute;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:rgba(0,190,115,0.95)";
+      d.appendChild(dot);
       d.dataset.i = i;
       box.appendChild(d);
     });
-    if (CROPMODE) {
-      box.onpointerdown = (e) => {
-        e.preventDefault();
-        const wrap = $("quadWrap").getBoundingClientRect();
-        const toImg = (ev) => [
-          Math.max(0, Math.min(im.width, (ev.clientX - wrap.left) / view.scale)),
-          Math.max(0, Math.min(im.height, (ev.clientY - wrap.top) / view.scale)),
-        ];
-        const a = toImg(e);
-        const move = (ev) => {
-          const b2 = toImg(ev);
-          QUAD = [[a[0], a[1]], [b2[0], a[1]], [b2[0], b2[1]], [a[0], b2[1]]];
-          paintQuad();
-        };
-        const up = () => {
-          window.removeEventListener("pointermove", move);
-          window.removeEventListener("pointerup", up);
-          if (!QUAD) return;
-          const xs = QUAD.map((p) => p[0]), ys = QUAD.map((p) => p[1]);
-          const x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
-          const y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
-          if (x1 - x0 < 40 || y1 - y0 < 40) return;
-          const c2 = cv(Math.round(x1 - x0), Math.round(y1 - y0)), g2 = ctx(c2);
-          g2.drawImage(im, Math.round(x0), Math.round(y0), Math.round(x1 - x0), Math.round(y1 - y0), 0, 0, c2.width, c2.height);
-          state.img = c2;
-          CROPMODE = false;
-          $("btnCropMode").classList.remove("primary");
-          $("cropHint").style.display = "none";
-          QUAD = suggestQuad(state.img);
-          paintQuad();
-          checkShot();
-        };
-        window.addEventListener("pointermove", move);
-        window.addEventListener("pointerup", up);
-      };
-      return;
-    }
-    box.onpointerdown = (e) => {
-      const t = e.target.closest("div[data-i]");
-      if (!t) return;
-      e.preventDefault();
-      const i = +t.dataset.i;
-      const wrap = $("quadWrap").getBoundingClientRect();
-      const move = (ev) => {
-        const x = Math.max(0, Math.min(im.width, (ev.clientX - wrap.left) / view.scale));
-        const y = Math.max(0, Math.min(im.height, (ev.clientY - wrap.top) / view.scale));
-        QUAD[i] = [x, y];
-        paintQuad();
-      };
-      const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", up);
+  }
+
+  function bindPointer() {
+    const wrap = $("quadWrap");
+    if (!wrap || wrap.dataset.bound) return;
+    wrap.dataset.bound = "1";
+    const c = $("quadCanvas");
+    const pts = new Map();
+    let mode = null, start = null, pinch = null;
+    const toCanvas = (ev) => { const r = c.getBoundingClientRect(); return [ev.clientX - r.left, ev.clientY - r.top]; };
+    const toImg = (ev) => {
+      const p = toCanvas(ev);
+      return [Math.max(0, Math.min(state.img.width, (p[0] - view.ox) / view.s)),
+              Math.max(0, Math.min(state.img.height, (p[1] - view.oy) / view.s))];
     };
+    wrap.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      try { wrap.setPointerCapture(e.pointerId); } catch (err) {}
+      pts.set(e.pointerId, toCanvas(e));
+      if (pts.size === 2) {
+        const a = [...pts.values()];
+        pinch = { d: Math.max(1, Math.hypot(a[0][0] - a[1][0], a[0][1] - a[1][1])), k: view.k,
+          mid: [(a[0][0] + a[1][0]) / 2, (a[0][1] + a[1][1]) / 2], ox: view.ox, oy: view.oy };
+        mode = "pinch";
+        return;
+      }
+      const t = e.target.closest ? e.target.closest("div[data-i]") : null;
+      if (MANUAL && t) { mode = "handle"; start = { i: +t.dataset.i }; return; }
+      if (CROPMODE) { const p = toImg(e); mode = "crop"; DRAG = [p, p]; paintQuad(); return; }
+      mode = "pan";
+      start = { p: toCanvas(e), ox: view.ox, oy: view.oy };
+    }, { passive: false });
+    wrap.addEventListener("pointermove", (e) => {
+      if (!pts.has(e.pointerId)) return;
+      e.preventDefault();
+      pts.set(e.pointerId, toCanvas(e));
+      if (mode === "pinch" && pts.size >= 2 && pinch) {
+        const a = [...pts.values()];
+        const d = Math.max(1, Math.hypot(a[0][0] - a[1][0], a[0][1] - a[1][1]));
+        const old = view.s;
+        view.k = Math.max(0.8, Math.min(6, pinch.k * d / pinch.d));
+        view.s = view.base * view.k;
+        const mx = (a[0][0] + a[1][0]) / 2, my = (a[0][1] + a[1][1]) / 2;
+        const ip = [(pinch.mid[0] - pinch.ox) / old, (pinch.mid[1] - pinch.oy) / old];
+        view.ox = mx - ip[0] * view.s;
+        view.oy = my - ip[1] * view.s;
+        paintQuad();
+        return;
+      }
+      if (mode === "handle" && start) { QUAD[start.i] = toImg(e); paintQuad(); return; }
+      if (mode === "crop" && DRAG) { DRAG[1] = toImg(e); paintQuad(); return; }
+      if (mode === "pan" && start) {
+        const p = toCanvas(e);
+        view.ox = start.ox + (p[0] - start.p[0]);
+        view.oy = start.oy + (p[1] - start.p[1]);
+        paintQuad();
+      }
+    }, { passive: false });
+    const end = (e) => {
+      pts.delete(e.pointerId);
+      if (mode === "crop" && DRAG) {
+        const [a, b2] = DRAG;
+        DRAG = null;
+        const x0 = Math.min(a[0], b2[0]), y0 = Math.min(a[1], b2[1]);
+        const x1 = Math.max(a[0], b2[0]), y1 = Math.max(a[1], b2[1]);
+        if (x1 - x0 >= 40 && y1 - y0 >= 40) {
+          applyCrop(x0, y0, x1, y1);
+          setCropHint("قصّينا على المستطيل اللي رسمته.");
+        } else {
+          setCropHint("المستطيل صغير أوي، جرّب ترسمه أكبر حوالين الجرافيك.");
+        }
+      }
+      if (pts.size === 0) { mode = null; start = null; pinch = null; }
+    };
+    wrap.addEventListener("pointerup", end);
+    wrap.addEventListener("pointercancel", end);
+    wrap.addEventListener("touchmove", (e) => { if (pts.size) e.preventDefault(); }, { passive: false });
+  }
+
+  function refreshPerspUI() {
+    const w = $("shotWarn");
+    const bw = $("btnWarp"), ba = $("btnCropAuto"), bm = $("btnManual"), ph = $("perspHint");
+    if (!bw || !w) return;
+    const shot = !w.classList.contains("hidden");
+    if (shot) {
+      bw.textContent = "قص التصميم تلقائيًا وكمّل";
+      bw.onclick = () => applyAutoCrop();
+      ba.style.display = "none";
+      if (ph) ph.textContent = "مش هنشتغل على الصورة كلها. هنقص حوالين الجرافيك الأول (المستطيل البرتقالي)، وبعدها بنفرّده.";
+    } else {
+      bw.textContent = "تمام، فرّد التصميم";
+      bw.onclick = doWarp;
+      ba.style.display = "";
+      if (ph) ph.textContent = "الأداة حددت حدود التصميم لوحدها. راجع الإطار الأخضر واضغط «تمام، فرّد التصميم».";
+    }
+    if (bm) bm.textContent = MANUAL ? "إخفاء المقابض" : "تعديل يدوي";
+  }
+
+  /* one crop path, shared by the drag gesture and the debug hook */
+  function applyCrop(x0, y0, x1, y1) {
+    const im = state.img;
+    if (!im) return false;
+    if (![x0, y0, x1, y1].every((v) => isFinite(v))) return false;
+    if (x1 - x0 < 40 || y1 - y0 < 40) return false;
+    const c2 = cv(Math.round(x1 - x0), Math.round(y1 - y0)), g2 = ctx(c2);
+    g2.drawImage(im, Math.round(x0), Math.round(y0), Math.round(x1 - x0), Math.round(y1 - y0), 0, 0, c2.width, c2.height);
+    state.img = c2;
+    CROPMODE = false;
+    view.k = 1;
+    SUG = null;
+    DRAG = null;
+    view.k = 1;
+    SUG = null;
+    DRAG = null;
+    const bh = $("btnCropMode");
+    if (bh) bh.classList.remove("primary");
+    $("cropHint").style.display = "none";
+    QUAD = suggestQuad(state.img);
+    paintQuad();
+    checkShot();
+    return true;
   }
 
   function deskewCanvas(c, deg) {
@@ -4086,7 +4455,8 @@ $("btnNest").onclick = doNest;
     if (!state.img || !QUAD) return;
     setBusy(true, "بيفرد التصميم…");
     try {
-      state.garment = sampleGarment(state.img);
+      state.garment = sampleGarment(state.img, QUAD);
+      state.garmentRGB = state.garment;
       let flat = warp(state.img, QUAD);
       const tilt = inkAngle(flat);
       if (Math.abs(tilt) > 0.2) flat = deskewCanvas(flat, tilt);
@@ -4110,25 +4480,42 @@ $("btnNest").onclick = doNest;
     const w = $("shotWarn");
     if (!w) return;
     const bad = ar > 1.6 || ar < 0.62 || cover < 0.18;
+    SUG = bad ? autoCropRect() : null;
+    let qa = 0;
+    if (QUAD) {
+      let a2 = 0;
+      for (let i = 0; i < QUAD.length; i++) {
+        const p2 = QUAD[i], p3 = QUAD[(i + 1) % QUAD.length];
+        a2 += p2[0] * p3[1] - p3[0] * p2[1];
+      }
+      qa = Math.abs(a2 / 2) / (im.width * im.height);
+    }
+    DOUBT = qa > 0.82 || !b;
     if (bad) {
       w.classList.remove("hidden");
-      w.textContent = "الصورة دي شكلها سكرين شوت أو صورة واسعة، مش التصميم مقصوص لوحده. اضغط «قص مستطيل» وحدد الجرافيك بس، وإلا التصميم هيطلع غلط.";
+      w.textContent = "الصورة دي شكلها سكرين شوت أو صورة واسعة، مش التصميم مقصوص لوحده. اقترحنا القص البرتقالي — اضغط الزرار الأساسي وهنقص ونكمّل على التصميم بس.";
     } else {
       w.classList.add("hidden");
       w.textContent = "";
     }
+    refreshPerspUI();
+    if (DOUBT && !MANUAL) setManual(true, true);
+    paintQuad();
   }
 
   function startPersp() {
     buildPerspCard();
+    MANUAL = false;
+    SUG = null;
+    DRAG = null;
+    view.k = 1;
     $("c-persp").classList.remove("hidden");
-    const q = suggestQuad(state.img);
-    QUAD = q || [
-      [state.img.width * 0.2, state.img.height * 0.2],
-      [state.img.width * 0.8, state.img.height * 0.2],
-      [state.img.width * 0.8, state.img.height * 0.8],
-      [state.img.width * 0.2, state.img.height * 0.8],
-    ];
+    const zr = $("zoomRow");
+    if (zr) zr.style.display = "none";
+    const bm = $("btnManual");
+    if (bm) bm.textContent = "تعديل يدوي";
+    QUAD = suggestQuad(state.img);
+    bindPointer();
     paintQuad();
     checkShot();
     $("c-persp").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -4167,23 +4554,40 @@ $("btnNest").onclick = doNest;
     return { cen, lab };
   }
 
-  function sampleGarment(im) {
-    const box = findDesign(im);
-    if (!box) return [128, 128, 128];
-    const px = Math.round(box.w * 0.10), py = Math.round(box.h * 0.10);
-    const x0 = Math.max(0, box.x - px), y0 = Math.max(0, box.y - py);
-    const x1 = Math.min(im.width, box.x + box.w + px), y1 = Math.min(im.height, box.y + box.h + py);
-    const c = cv(x1 - x0, y1 - y0), g = ctx(c);
-    g.drawImage(im, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
-    const d = g.getImageData(0, 0, c.width, c.height).data;
-    const bx0 = box.x - x0, by0 = box.y - y0, bx1 = bx0 + box.w, by1 = by0 + box.h;
-    let r = 0, gg = 0, b = 0, n = 0;
-    for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
-      if (x >= bx0 - 2 && x <= bx1 + 2 && y >= by0 - 2 && y <= by1 + 2) continue;
-      const i = (y * c.width + x) * 4;
-      r += d[i]; gg += d[i + 1]; b += d[i + 2]; n++;
+  function sampleGarment(im, quad) {
+    /* the fabric is what sits just outside the print, not the average of the
+       whole frame: take the ring around the quad and use the median colour. */
+    const S = Math.min(1, 240 / Math.max(im.width, im.height));
+    const w = Math.max(24, Math.round(im.width * S)), h = Math.max(24, Math.round(im.height * S));
+    const c = cv(w, h), g = ctx(c);
+    g.drawImage(im, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data;
+    let bx0, by0, bx1, by1;
+    if (quad && quad.length === 4) {
+      const xs = quad.map((p2) => p2[0] * S), ys = quad.map((p2) => p2[1] * S);
+      bx0 = Math.min.apply(null, xs); bx1 = Math.max.apply(null, xs);
+      by0 = Math.min.apply(null, ys); by1 = Math.max.apply(null, ys);
+    } else {
+      const box = findDesign(im);
+      if (!box) return [128, 128, 128];
+      bx0 = box.x * S; by0 = box.y * S; bx1 = (box.x + box.w) * S; by1 = (box.y + box.h) * S;
     }
-    return n ? [r / n, gg / n, b / n] : [128, 128, 128];
+    const pw = bx1 - bx0, ph = by1 - by0;
+    const ox = pw * 0.05, oy = ph * 0.05;
+    const ix0 = bx0 - ox, iy0 = by0 - oy, ix1 = bx1 + ox, iy1 = by1 + oy;
+    const ax = pw * 0.22, ay = ph * 0.22;
+    const ox0 = bx0 - ax, oy0 = by0 - ay, ox1 = bx1 + ax, oy1 = by1 + ay;
+    const rs = [], gs = [], bs = [];
+    for (let y = Math.max(0, Math.round(oy0)); y < Math.min(h, Math.round(oy1)); y++) {
+      for (let x = Math.max(0, Math.round(ox0)); x < Math.min(w, Math.round(ox1)); x++) {
+        if (x > ix0 && x < ix1 && y > iy0 && y < iy1) continue;
+        const i = (y * w + x) * 4;
+        rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
+      }
+    }
+    if (rs.length < 30) return [128, 128, 128];
+    const q = (a) => { a.sort((p2, q2) => p2 - q2); return a[a.length >> 1] || 0; };
+    return [q(rs), q(gs), q(bs)];
   }
 
   function detectFlatBg(w, h, data) {
@@ -4250,9 +4654,17 @@ $("btnNest").onclick = doNest;
     for (let p = 0; p < w * h; p++) {
       if (bgMask && bgMask[p]) continue;
       const r = data[p * 4], g2 = data[p * 4 + 1], b2 = data[p * 4 + 2];
-      if (!bgMask) {
+      /* the fabric itself is never ink, even when a flat page background was found */
+      if (!state.keepBg) {
+        /* fabric keeps its hue when it folds or catches the light, print does not */
+        const kr = r / Math.max(6, garment[0]), kg = g2 / Math.max(6, garment[1]), kb = b2 / Math.max(6, garment[2]);
+        const kmax = Math.max(kr, kg, kb), kmin = Math.min(kr, kg, kb);
+        const mxv = Math.max(r, g2, b2), mnv = Math.min(r, g2, b2);
+        const sat = mxv ? (mxv - mnv) / mxv : 0;
         const dr = r - garment[0], dg = g2 - garment[1], db = b2 - garment[2];
-        if (Math.sqrt(0.9 * dr * dr + 1.1 * dg * dg + 0.9 * db * db) <= 46) continue;
+        const near = Math.sqrt(0.9 * dr * dr + 1.1 * dg * dg + 0.9 * db * db) <= 44;
+        const fabric = (kmax / Math.max(0.02, kmin)) < 1.45 && kmax < 1.85 && kmax > 0.28 && sat < 0.18;
+        if (near || fabric) continue;
       }
       inkIdx.push(p);
     }
@@ -4262,27 +4674,86 @@ $("btnNest").onclick = doNest;
       const p = inkIdx[i];
       px[i * 3] = data[p * 4]; px[i * 3 + 1] = data[p * 4 + 1]; px[i * 3 + 2] = data[p * 4 + 2];
     }
-    // 2) cluster only the ink, so the fabric never eats a colour
-    const k = Math.max(1, Math.min(8, kWant || 8));
+    // 2) cluster only the ink at the widest setting, then merge similar colours
+    const k = 8;
     const { cen, lab } = kmeans(px, k, 12);
     const counts = new Array(k).fill(0);
     for (let i = 0; i < inkIdx.length; i++) counts[lab[i]]++;
     const totalInk = inkIdx.length;
-
-    let layers = [];
-    for (let ci = 0; ci < k; ci++) {
-      if (!counts[ci] || counts[ci] / totalInk < 0.01) continue;
-      layers.push({ ci, color: cen[ci].map((v) => Math.round(v)), share: counts[ci] / totalInk });
+    const TOL = Math.max(2, Math.min(34, state.mergeTol == null ? 14 : state.mergeTol));
+    const dcol = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    /* only shades of the same colour merge. Two different colour families never do,
+       whatever the slider says (lemon yellow stays away from orange). */
+    const hsl = (c2) => {
+      const r = c2[0] / 255, g2 = c2[1] / 255, b2 = c2[2] / 255;
+      const mx = Math.max(r, g2, b2), mn = Math.min(r, g2, b2), dd = mx - mn;
+      const l = (mx + mn) / 2;
+      const sat = dd ? dd / (1 - Math.abs(2 * l - 1) || 1) : 0;
+      let h = 0;
+      if (dd) {
+        if (mx === r) h = ((g2 - b2) / dd) % 6;
+        else if (mx === g2) h = (b2 - r) / dd + 2;
+        else h = (r - g2) / dd + 4;
+        h *= 60;
+        if (h < 0) h += 360;
+      }
+      return { h, s: Math.min(1, sat), l };
+    };
+    const sameFamily = (a, b2) => {
+      const A = hsl(a), B = hsl(b2);
+      if (A.s < 0.12 || B.s < 0.12) {
+        if (A.s < 0.12 && B.s < 0.12) return Math.abs(A.l - B.l) < 0.05;
+        return false;
+      }
+      let dh = Math.abs(A.h - B.h);
+      if (dh > 180) dh = 360 - dh;
+      return dh < 12 && Math.abs(A.s - B.s) < 0.15 && Math.abs(A.l - B.l) < 0.10;
+    };
+    const cl = [];
+    for (let ci = 0; ci < k; ci++) if (counts[ci]) cl.push({ ci, color: cen[ci].map((v) => Math.round(v)), n: counts[ci] });
+    cl.sort((a, b) => b.n - a.n);
+    const groups = [];
+    for (const c2 of cl) {
+      const near = groups.find((G) => dcol(G.color, c2.color) < TOL && sameFamily(G.color, c2.color));
+      if (near) { near.n += c2.n; near.cis.push(c2.ci); }
+      else groups.push({ color: c2.color.slice(), n: c2.n, cis: [c2.ci] });
     }
-    // 3) two clusters that look the same are one colour
-    layers.sort((a, b) => b.share - a.share);
-    const merged = [];
-    for (const L of layers) {
-      const near = merged.find((M) => Math.hypot(M.color[0] - L.color[0], M.color[1] - L.color[1], M.color[2] - L.color[2]) < 30);
-      if (near) { near.share += L.share; near.ci2 = (near.ci2 || []).concat([L.ci]); }
-      else merged.push(Object.assign({}, L, { ci2: [L.ci] }));
+    // a colour that only exists as scattered specks is anti-aliasing, not a print colour
+    const byCl = new Map();
+    for (let i = 0; i < inkIdx.length; i++) {
+      const k2 = lab[i];
+      if (!byCl.has(k2)) byCl.set(k2, []);
+      byCl.get(k2).push(inkIdx[i]);
     }
-    layers = merged.slice(0, Math.max(1, Math.min(6, kWant || 6)));
+    const speck = new Set();
+    for (const G of groups) {
+      if (G.n / totalInk >= 0.06) continue;
+      const m2 = new Uint8Array(w * h);
+      for (const ci of G.cis) { const arr = byCl.get(ci) || []; for (let q = 0; q < arr.length; q++) m2[arr[q]] = 1; }
+      const rr = label(m2, w, h);
+      let mx2 = 0;
+      for (const cp of rr.comps) if (cp.area > mx2) mx2 = cp.area;
+      if (mx2 < totalInk * 0.006) speck.add(G);
+    }
+    const MIN = Math.max(24, totalInk * 0.006);
+    let keep = groups.filter((G) => G.n >= MIN && !speck.has(G));
+    const tiny = groups.filter((G) => G.n < MIN || speck.has(G));
+    if (!keep.length) keep = [groups[0]];
+    for (const t of tiny) {
+      let best = keep[0], bd = Infinity;
+      for (const G of keep) { const dd = dcol(G.color, t.color); if (dd < bd) { bd = dd; best = G; } }
+      best.n += t.n; best.cis = best.cis.concat(t.cis);
+    }
+    keep.sort((a, b) => b.n - a.n);
+    while (keep.length > 6) {
+      const last = keep.pop();
+      let best = keep[0], bd = Infinity;
+      for (const G of keep) { const dd = dcol(G.color, last.color); if (dd < bd) { bd = dd; best = G; } }
+      best.n += last.n; best.cis = best.cis.concat(last.cis);
+    }
+    keep.sort((a, b) => b.n - a.n);
+    const layers = keep.map((G) => ({ color: G.color, share: G.n / totalInk, ci2: G.cis }));
+    state.mergeInfo = { tol: TOL, raw: cl.length, kept: layers.length, folded: tiny.length, capped: keep.length >= 6, speck: speck.size };
     if (!layers.length) { await runExtract(22, 3); return; }
     const layerOf = new Int16Array(w * h).fill(-1);
     const ciToLayer = new Map();
@@ -4327,8 +4798,9 @@ $("btnNest").onclick = doNest;
     const bb = bboxOf(union, w, h);
     state.maskBox = [bb.x0, bb.y0, bb.x1, bb.y1, w, h];
     state.designSvg = composeSvg(out, bb);
-    state.colorCount = kWant || 6;
+    state.colorCount = layers.length;
     afterLayers();
+    if (window.__paintLayers) window.__paintLayers();
   }
 
   function cleanMask(m, w, h) {
@@ -4447,7 +4919,10 @@ $("btnNest").onclick = doNest;
         <button class="ghost small" id="btnMoreColors">زوّد لون</button>
         <button class="ghost small" id="btnFewerColors">قلّل لون</button>
       </div>
-      <label class="check" style="margin-top:8px"><input type="checkbox" id="keepBg"> الخلفية جزء من التصميم (إطار مقصود)</label>`;
+      <label class="check" style="margin-top:8px"><input type="checkbox" id="keepBg"> الخلفية جزء من التصميم (إطار مقصود)</label>
+      <label class="f" style="margin-top:12px">دمج الدرجات المتقاربة (نفس اللون): <b id="mergeVal">14</b></label>
+      <input type="range" id="mergeTol" min="2" max="34" step="2" value="14" style="width:100%">
+      <p class="hint" id="mergeInfo" style="margin-top:4px"></p>`;
     card.insertBefore(box, card.firstChild.nextSibling);
     const paint = () => {
       $("layerList").innerHTML = state.layers.map((L, i) => `
@@ -4465,6 +4940,14 @@ $("btnNest").onclick = doNest;
           refreshLayerPreview();
         };
       });
+      const mi = $("mergeInfo");
+      if (mi) {
+        const M = state.mergeInfo || {};
+        mi.textContent = `الألوان النهائية: ${state.layers.length}` +
+          (M.folded ? ` — اتدمج ${M.folded} لون صغير في أقرب لون` : "") +
+          (M.capped ? " — وصلنا لسقف ٦ ألوان" : "") +
+          (M.tol ? ` (حد الدمج ${M.tol})` : "");
+      }
       $("layerList").querySelectorAll("input[type=color]").forEach((el) => {
         el.oninput = () => {
           const h = el.value.replace("#", "");
@@ -4476,19 +4959,29 @@ $("btnNest").onclick = doNest;
       });
     };
     paint();
+    window.__paintLayers = paint;
+    const mt = $("mergeTol");
+    if (mt) {
+      mt.value = state.mergeTol == null ? 14 : state.mergeTol;
+      const mv = $("mergeVal");
+      if (mv) mv.textContent = mt.value;
+      mt.oninput = () => { state.mergeTol = +mt.value; if (mv) mv.textContent = mt.value; };
+      mt.onchange = async () => { await extractLayers(state.colorCount || 6); };
+    }
     const kb = $("keepBg");
     if (kb) kb.onchange = async () => {
       state.keepBg = kb.checked;
       await extractLayers(state.colorCount || 6);
     };
-    $("btnMoreColors").onclick = async () => {
-      state.colorCount = Math.min(6, (state.colorCount || 6) + 1);
-      await extractLayers(state.colorCount);
+    const setTol = async (v) => {
+      state.mergeTol = Math.max(2, Math.min(34, v));
+      const mt2 = $("mergeTol"), mv2 = $("mergeVal");
+      if (mt2) mt2.value = state.mergeTol;
+      if (mv2) mv2.textContent = state.mergeTol;
+      await extractLayers(state.colorCount || 6);
     };
-    $("btnFewerColors").onclick = async () => {
-      state.colorCount = Math.max(1, (state.colorCount || 6) - 1);
-      await extractLayers(state.colorCount);
-    };
+    $("btnMoreColors").onclick = () => setTol((state.mergeTol == null ? 14 : state.mergeTol) - 4);
+    $("btnFewerColors").onclick = () => setTol((state.mergeTol == null ? 14 : state.mergeTol) + 4);
     const sw = $("swatches");
     if (sw) sw.parentNode.style.display = "none";   // per-layer colours take over
   }
@@ -4618,6 +5111,17 @@ $("btnNest").onclick = doNest;
   window.__warp = warp;
   window.__suggestQuad = suggestQuad;
   window.__layers = () => state.layers;
+  window.__cropRect = applyCrop;
+  window.__autoCrop = applyAutoCrop;
+  window.__autoCropRect = autoCropRect;
+  window.__subjectCropRect = subjectCropRect;
+  window.__inkMask = inkMask;
+  window.__inkDebug = function(im){ if(1) return []; const S=Math.min(1,220/Math.max(im.width,im.height));const w=Math.max(40,Math.round(im.width*S)),h=Math.max(40,Math.round(im.height*S));const c=cv(w,h),g=ctx(c);g.drawImage(im,0,0,w,h);const d=g.getImageData(0,0,w,h).data;const n=w*h;const flat=new Uint8ClampedArray(n*3);for(let i=0;i<n;i++){flat[i*3]=d[i*4];flat[i*3+1]=d[i*4+1];flat[i*3+2]=d[i*4+2];}const {cen,lab}=kmeans(flat,8,7);const st=[];for(let k=0;k<8;k++)st.push({n:0,x0:1e9,y0:1e9,x1:-1,y1:-1,bd:0});const bx=Math.max(1,Math.round(w*0.12)),by=Math.max(1,Math.round(h*0.12));for(let y=0;y<h;y++)for(let x=0;x<w;x++){const k=lab[y*w+x],s2=st[k];s2.n++;if(x<s2.x0)s2.x0=x;if(x>s2.x1)s2.x1=x;if(y<s2.y0)s2.y0=y;if(y>s2.y1)s2.y1=y;if(x<bx||x>w-bx||y<by||y>h-by)s2.bd++;}return st.map((s2,k)=>({k,hex:cen[k].map(v=>Math.round(v)),cov:+(s2.n/n).toFixed(3),spread:+(((s2.x1-s2.x0+1)*(s2.y1-s2.y0+1))/n).toFixed(2),border:+(s2.bd/Math.max(1,s2.n)).toFixed(2),box:[s2.x0,s2.y0,s2.x1,s2.y1]}));};
+  window.__manual = setManual;
+  window.__zoom = zoomBy;
+  window.__persp = () => ({ quad: QUAD, sug: SUG, doubt: DOUBT, manual: MANUAL, k: view.k, s: view.s, ox: view.ox, oy: view.oy });
+  window.__cropMode = () => CROPMODE;
+  window.__shotWarn = () => { const w = $("shotWarn"); return w && !w.classList.contains("hidden") ? w.textContent : ""; };
 })();
 
 </script>
