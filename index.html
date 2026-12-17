@@ -1967,7 +1967,10 @@ async function drawSheet(placed, usedCm, dpi, withBg) {
   for (const p of placed) {
     const x = (p.x) / 2.54 * dpi, y = (p.y + MARGIN) / 2.54 * dpi;
     const w = p.wCm / 2.54 * dpi, h = p.hCm / 2.54 * dpi;
-    const art = await renderDesign(p.svg, Math.round(w), Math.round(h), p.color);
+    // a 90° item's wCm/hCm are the rotated footprint: render the art at its own aspect, then rotate
+    const art = p.rot === 90
+      ? await renderDesign(p.svg, Math.round(h), Math.round(w), p.color)
+      : await renderDesign(p.svg, Math.round(w), Math.round(h), p.color);
     if (p.rot === 90) {
       g.save();
       g.translate(x + w / 2, y + h / 2);
@@ -3168,7 +3171,10 @@ async function drawSection(placed, y0Cm, hCm, dpi) {
     const py = p.y + MARGIN;
     if (py + p.hCm <= y0Cm + 1e-9 || py >= y0Cm + hCm - 1e-9) continue;
     const x = p.x * cm, y = (py - y0Cm) * cm, w = p.wCm * cm, h = p.hCm * cm;
-    const art = await renderDesign(p.svg, Math.max(60, Math.round(w)), Math.max(60, Math.round(h)), p.color);
+    // same rule as drawSheet: a rotated item keeps its own aspect, only the footprint is swapped
+    const art = p.rot === 90
+      ? await renderDesign(p.svg, Math.max(60, Math.round(h)), Math.max(60, Math.round(w)), p.color)
+      : await renderDesign(p.svg, Math.max(60, Math.round(w)), Math.max(60, Math.round(h)), p.color);
     if (p.rot === 90) {
       g.save();
       g.translate(x + w / 2, y + h / 2);
