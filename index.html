@@ -93,7 +93,8 @@ summary{font-size:14px;color:var(--ink2);cursor:pointer}
       <label class="f">حساسية السحب</label>
       <input type="range" id="sens" min="8" max="60" value="22" style="width:100%">
       <label class="f">تنضيف النقط</label>
-      <input type="range" id="clean" min="0" max="10" value="3" style="width:100%">
+      <input type="range" id="clean" min="0" max="10" value="0" style="width:100%">
+      <p class="hint" style="margin:2px 0 0">٠ = بيسيب كل النقط والرشّ زي الأصل. حرّكه لو عايز تشيل نقط صغيرة بنفسك.</p>
       <div class="row" style="margin-top:10px">
         <button class="ghost small" id="btnRetry">أعد السحب بالإعدادات دي</button>
       </div>
@@ -2054,7 +2055,7 @@ async function handleFile(file) {
     state.film = []; state.sheet = null;
     $("c-film").classList.add("hidden"); $("c-dl").classList.add("hidden");
     $("nestOut").innerHTML = ""; $("filmList").innerHTML = ""; renderFilm();
-    await runExtract(22, 3);
+    await runExtract(22, 0);
     $("c-work").scrollIntoView({behavior: "smooth", block: "start"});
   } catch (e) {
     $("workBody").innerHTML = `<div class="err">${e.message}. جرّب صورة أوضح.</div>`;
@@ -2070,7 +2071,7 @@ $("btnDemo").onclick = async () => {
   state.img = await loadImg(DEMO_SRC);
   state.film = []; state.sheet = null;
   $("c-film").classList.add("hidden"); $("c-dl").classList.add("hidden");
-  await runExtract(22, 3);
+  await runExtract(22, 0);
   setBusy(false);
   $("c-work").scrollIntoView({behavior: "smooth", block: "start"});
 };
@@ -2117,7 +2118,7 @@ const qs = new URLSearchParams(location.search);
 if (qs.get("demo") === "1") {
   (async () => {
     state.img = await loadImg(DEMO_SRC);
-    await runExtract(22, 3);
+    await runExtract(22, 0);
     $("preset").value = "auto";
     // the film is built from the real print area of each size, not free sizes
     const plan = [["M", "back", "#111111"], ["L", "back", "#c62828"], ["XL", "back", "#1f3a5f"], ["XXL", "back", "#d4af37"], ["M", "front", "#2e7d32"], ["L", "front", "#6d4c41"]];
@@ -2542,7 +2543,7 @@ buildMask = function (im, box, sens, clean) {
   state._bm.s2 = shareOf(mask);
 
   const {lab, comps} = label(mask, w, h);
-  const minArea = Math.max(8, n * 0.0008 * (1 + clean / 4));
+  const minArea = clean > 0 ? Math.max(2, n * 0.0002 * clean) : 1;
   const keep = new Set(comps.filter(cp => cp.area >= minArea).map(cp => cp.id));
   for (let p = 0; p < n; p++) if (mask[p] && !keep.has(lab[p])) mask[p] = 0;
   state._bm.s3 = shareOf(mask); state._bm.comps = comps.length;
@@ -4680,7 +4681,7 @@ $("btnNest").onclick = doNest;
       }
       inkIdx.push(p);
     }
-    if (inkIdx.length < 200) { await runExtract(22, 3); return; }
+    if (inkIdx.length < 200) { await runExtract(22, 0); return; }
     const px = new Float32Array(inkIdx.length * 3);
     for (let i = 0; i < inkIdx.length; i++) {
       const p = inkIdx[i];
@@ -4766,7 +4767,7 @@ $("btnNest").onclick = doNest;
     keep.sort((a, b) => b.n - a.n);
     const layers = keep.map((G) => ({ color: G.color, share: G.n / totalInk, ci2: G.cis }));
     state.mergeInfo = { tol: TOL, raw: cl.length, kept: layers.length, folded: tiny.length, capped: keep.length >= 6, speck: speck.size };
-    if (!layers.length) { await runExtract(22, 3); return; }
+    if (!layers.length) { await runExtract(22, 0); return; }
     const layerOf = new Int16Array(w * h).fill(-1);
     const ciToLayer = new Map();
     layers.forEach((L, li) => (L.ci2 || [L.ci]).forEach((ci) => ciToLayer.set(ci, li)));
@@ -4801,7 +4802,7 @@ $("btnNest").onclick = doNest;
         for (let p = 0; p < w * h; p++) if (L.mask[p] && drop.has(rr.lab[p])) { L.mask[p] = 0; union[p] = 0; }
       }
     }
-    if (!out.length) { await runExtract(22, 3); return; }
+    if (!out.length) { await runExtract(22, 0); return; }
 
     state.layers = out;
     state.layerW = w; state.layerH = h;
@@ -4816,10 +4817,12 @@ $("btnNest").onclick = doNest;
   }
 
   function cleanMask(m, w, h) {
-    // specks only: any morphology here eats the thin strokes of a graffiti piece
+    // specks only, and only when the user asked for it: at 0 every dot of spray stays
     const n = w * h;
+    const ca = state.clean == null ? 0 : +state.clean;
+    if (ca <= 0) return m;
     const { lab, comps } = label(m, w, h);
-    const minArea = Math.max(16, n * 0.00008);
+    const minArea = Math.max(2, n * 0.00002 * ca);
     const keep = new Set(comps.filter((cp) => cp.area >= minArea).map((cp) => cp.id));
     const out = new Uint8Array(n);
     for (let p = 0; p < n; p++) if (m[p] && keep.has(lab[p])) out[p] = 1;
@@ -5149,10 +5152,17 @@ $("btnNest").onclick = doNest;
       const h = $("invertHint");
       if (h) h.style.display = state.invert ? "block" : "none";
       if (state.layers && window.__extractLayers) await window.__extractLayers(state.colorCount || 6);
-      else if (typeof runExtract === "function") await runExtract(22, 3);
+      else if (typeof runExtract === "function") await runExtract(22, state.clean || 0);
     };
   }
-  const iv = setInterval(() => { if ($("btnInvert")) { wire(); } }, 250);
+  if (state.clean == null) state.clean = 0;
+  function wireClean() {
+    const c2 = $("clean");
+    if (!c2 || c2.dataset.wired) return;
+    c2.dataset.wired = "1";
+    c2.oninput = () => { state.clean = +c2.value; };
+  }
+  const iv = setInterval(() => { if ($("btnInvert")) { wire(); } wireClean(); }, 250);
   window.__setInvert = (v) => {
     state.invert = !!v;
     const b = $("btnInvert");
