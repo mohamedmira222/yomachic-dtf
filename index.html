@@ -3725,12 +3725,16 @@ $("btnNest").onclick = doNest;
     return out;
   }
 
+  /* a dot screen only means something near print resolution; below ~100 DPI it just
+     aliases into specks and shatters the design on the mockup and the small previews */
+  const MIN_HT_PXCM = 40;
+
   const origRender = renderDesign;
   renderDesign = async function (svg, wPx, hPx, color) {
     const c = await origRender(svg, wPx, hPx, color);
     if (!HT.on || !state.design || !state.design.wCm) return c;
     const pxPerCm = wPx / state.design.wCm;
-    if (!(pxPerCm > 0)) return c;
+    if (!(pxPerCm >= MIN_HT_PXCM)) return c;
     return halftoneCanvas(c, pxPerCm);
   };
 
@@ -4156,14 +4160,13 @@ $("btnNest").onclick = doNest;
         if (bb) {
           const bbArea = (bb[2] - bb[0]) * (bb[3] - bb[1]);
           if (bbArea > 0.03 * imgArea && bbArea < 0.55 * imgArea) {
-            const px = 0.06 * (bb[2] - bb[0]), py = 0.06 * (bb[3] - bb[1]);
-            const bx0 = Math.max(0, bb[0] - px), by0 = Math.max(0, bb[1] - py);
-            const bx1 = Math.min(im.width, bb[2] + px), by1 = Math.min(im.height, bb[3] + py);
+            const bx0 = Math.max(0, bb[0]), by0 = Math.max(0, bb[1]);
+            const bx1 = Math.min(im.width, bb[2]), by1 = Math.min(im.height, bb[3]);
             return [[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1]];
           }
         }
       }
-      const padX = 0.06 * (x1 - x0), padY = 0.06 * (y1 - y0);
+      const padX = 0, padY = 0;   // no hidden margin: the box is the ink, nothing wider
       x0 = Math.max(0, x0 - padX); y0 = Math.max(0, y0 - padY);
       x1 = Math.min(im.width, x1 + padX); y1 = Math.min(im.height, y1 + padY);
       if ((x1 - x0) * (y1 - y0) < 0.02 * imgArea) {
@@ -4189,6 +4192,8 @@ $("btnNest").onclick = doNest;
 
   /* ---------------- the corner card ---------------- */
   let QUAD = null, CROPMODE = false, MANUAL = false, SUG = null, DOUBT = false, DRAG = null, CROPPED = false;
+  let CROP_MARGIN = 0;   // % of the chosen box; 0 = crop exactly what the user picked
+  try { const v = parseFloat(localStorage.getItem("yomachic_crop_margin")); if (isFinite(v) && v >= 0 && v <= 10) CROP_MARGIN = v; } catch (e) {}
   let view = { base: 1, k: 1, s: 1, ox: 0, oy: 0, w: 0, h: 0 };
 
   function buildPerspCard() {
@@ -4218,6 +4223,8 @@ $("btnNest").onclick = doNest;
         <button class="ghost small" id="btnCropDraw" style="white-space:nowrap">ارسم القص بإيدي</button>
         <button class="ghost small" id="btnStraight" style="white-space:nowrap">رجّع الإطار مستطيل</button>
       </div>
+      <label class="f" style="margin-top:10px">هامش حوالين القص: <b id="mgVal">0٪</b></label>
+      <input type="range" id="mgRange" min="0" max="10" step="1" value="0" style="width:100%">
       <p class="hint" id="cropHint" style="display:none"></p>`;
     const up = $("c-upload");
     up.parentNode.insertBefore(card, up.nextSibling);
@@ -4228,6 +4235,16 @@ $("btnNest").onclick = doNest;
       setCropHint(CROPMODE ? "اسحب مستطيل حوالين الجرافيك بس. الصفحة مش هتتحرك وانت بتسحب." : "");
       paintQuad();
     };
+    const mg = $("mgRange"), mgv = $("mgVal");
+    if (mg) {
+      mg.value = String(CROP_MARGIN);
+      if (mgv) mgv.textContent = CROP_MARGIN + "٪";
+      mg.oninput = () => {
+        CROP_MARGIN = +mg.value;
+        if (mgv) mgv.textContent = CROP_MARGIN + "٪";
+        try { localStorage.setItem("yomachic_crop_margin", String(CROP_MARGIN)); } catch (e) {}
+      };
+    }
     $("btnManual").onclick = () => setManual(!MANUAL);
     $("btnStraight").onclick = () => {
       if (!QUAD) return;
@@ -4276,26 +4293,41 @@ $("btnNest").onclick = doNest;
     if (sub) return sub;
     const b = findDesign(im);
     if (!b || b.w < 24 || b.h < 24) return null;
-    const pad = 0.05 * Math.max(b.w, b.h);
-    const x0 = Math.max(0, b.x - pad), y0 = Math.max(0, b.y - pad);
-    const x1 = Math.min(im.width, b.x + b.w + pad), y1 = Math.min(im.height, b.y + b.h + pad);
+    const x0 = Math.max(0, b.x), y0 = Math.max(0, b.y);
+    const x1 = Math.min(im.width, b.x + b.w), y1 = Math.min(im.height, b.y + b.h);
     if ((x1 - x0) * (y1 - y0) > 0.93 * im.width * im.height) return null;
     return [x0, y0, x1, y1];
   }
 
+  /* the box the user actually chose: the green frame, never a wider guess */
+  function quadBox() {
+    if (!QUAD) return null;
+    let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+    for (const [x, y] of QUAD) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    if (!(x1 - x0 > 20 && y1 - y0 > 20)) return null;
+    return [x0, y0, x1, y1];
+  }
+
+  function marginBox(r) {
+    if (!CROP_MARGIN) return r;
+    const mx = (r[2] - r[0]) * CROP_MARGIN / 100, my = (r[3] - r[1]) * CROP_MARGIN / 100;
+    return [r[0] - mx, r[1] - my, r[2] + mx, r[3] + my];
+  }
+
   function applyAutoCrop() {
-    const r = SUG || autoCropRect();
-    if (!r) { setCropHint("التصميم واخد الصورة كلها، مفيش حاجة زيادة تتقص. كمّل عادي."); return false; }
+    let r = quadBox() || SUG || autoCropRect();
+    if (!r) { setCropHint("حدّد الإطار الأخضر حوالين التصميم الأول."); return false; }
+    r = marginBox(r);
     const ok = applyCrop(r[0], r[1], r[2], r[3]);
-    if (ok) setCropHint("قصّينا حوالين التصميم تلقائيًا (المستطيل البرتقالي). لو القص غلط، اضغط «تعديل يدوي» وارسم المستطيل بنفسك، أو ابدأ من جديد.");
+    if (ok) setCropHint("قصّينا على حدود الإطار الأخضر بالحرف (الهامش " + CROP_MARGIN + "٪).");
     return ok;
   }
 
   /* the primary button on a screenshot: crop around the design, then flatten, one press */
   function cropAndContinue() {
     if (!state.img) return;
-    const r = SUG || autoCropRect();
-    if (r) applyCrop(r[0], r[1], r[2], r[3]);
+    const r0 = quadBox() || SUG || autoCropRect();
+    if (r0) { const r = marginBox(r0); applyCrop(r[0], r[1], r[2], r[3]); }
     else setCropHint("مفيش حاجة زيادة نقصها — بنفرّد الإطار الأخضر زي ما هو.");
     return doWarp();
   }
@@ -4863,6 +4895,38 @@ $("btnNest").onclick = doNest;
       best.n += last.n; best.cis = best.cis.concat(last.cis);
     }
     keep.sort((a, b) => b.n - a.n);
+    /* the same ink photographed across a fold comes back as several shades: print it as one flat colour */
+    if (state.flatColors !== false) {
+      const hsl = (c) => {
+        const r = c[0] / 255, g = c[1] / 255, b = c[2] / 255;
+        const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+        let h = 0, sat = 0;
+        if (d > 1e-6) {
+          sat = d / (1 - Math.abs(2 * l - 1));
+          if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4;
+          h *= 60; if (h < 0) h += 360;
+        }
+        return [h, sat, l];
+      };
+      const fam = [];
+      for (const G of keep) {
+        const [h1, s1, l1] = hsl(G.color);
+        const f = fam.find((F) => {
+          const [h2, s2, l2] = hsl(F.color);
+          const dh = Math.min(Math.abs(h1 - h2), 360 - Math.abs(h1 - h2));
+          const grey = s1 < 0.14 && s2 < 0.14;
+          return (dh < 18 || grey) && Math.abs(s1 - s2) < 0.28 && Math.abs(l1 - l2) < 0.42;
+        });
+        if (f) { f.members.push(G); f.sum[0] += G.color[0] * G.n; f.sum[1] += G.color[1] * G.n; f.sum[2] += G.color[2] * G.n; f.n += G.n; }
+        else fam.push({ color: G.color.slice(), members: [G], sum: [G.color[0] * G.n, G.color[1] * G.n, G.color[2] * G.n], n: G.n });
+      }
+      /* flat colour = the pixel-weighted mean of the family: the region keeps its true colour
+         while the light gradient across it goes away */
+      for (const F of fam) {
+        const flat = [0, 1, 2].map((i) => Math.max(0, Math.min(255, Math.round(F.sum[i] / Math.max(1, F.n)))));
+        for (const G of F.members) G.color = flat.slice();
+      }
+    }
     const layers = keep.map((G) => ({ color: G.color, share: G.n / totalInk, ci2: G.cis }));
     state.mergeInfo = { tol: TOL, raw: cl.length, kept: layers.length, folded: tiny.length, capped: keep.length >= 6, speck: speck.size };
     if (!layers.length) { await runExtract(22, 0); return; }
@@ -5033,6 +5097,7 @@ $("btnNest").onclick = doNest;
         <button class="ghost small" id="btnFewerColors">قلّل لون</button>
       </div>
       <label class="check" style="margin-top:8px"><input type="checkbox" id="keepBg"> الخلفية جزء من التصميم (إطار مقصود)</label>
+      <label class="check" style="margin-top:6px"><input type="checkbox" id="flatColors" checked> تسوية درجات الإضاءة (ألوان مسطحة)</label>
       <label class="f" style="margin-top:12px">دمج الدرجات المتقاربة (نفس اللون): <b id="mergeVal">14</b></label>
       <input type="range" id="mergeTol" min="2" max="34" step="2" value="14" style="width:100%">
       <p class="hint" id="mergeInfo" style="margin-top:4px"></p>`;
@@ -5086,6 +5151,14 @@ $("btnNest").onclick = doNest;
       state.keepBg = kb.checked;
       await extractLayers(state.colorCount || 6);
     };
+    const fc = $("flatColors");
+    if (fc) {
+      fc.checked = state.flatColors !== false;
+      fc.onchange = async () => {
+        state.flatColors = fc.checked;
+        await extractLayers(state.colorCount || 6);
+      };
+    }
     const setTol = async (v) => {
       state.mergeTol = Math.max(2, Math.min(34, v));
       const mt2 = $("mergeTol"), mv2 = $("mergeVal");
