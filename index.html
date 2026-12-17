@@ -1967,39 +1967,17 @@ async function drawSheet(placed, usedCm, dpi, withBg) {
   for (const p of placed) {
     const x = (p.x) / 2.54 * dpi, y = (p.y + MARGIN) / 2.54 * dpi;
     const w = p.wCm / 2.54 * dpi, h = p.hCm / 2.54 * dpi;
-    // a turned design keeps its own proportions: render it tall, then rotate it into its box
-    const art = p.rot === 90
-      ? await renderDesign(p.svg, Math.max(8, Math.round(h)), Math.max(8, Math.round(w)), p.color)
-      : await renderDesign(p.svg, Math.max(8, Math.round(w)), Math.max(8, Math.round(h)), p.color);
-    // preview pass only: a soft grey edge, so white ink still reads on the light checkerboard
-    const halo = withBg === false ? silhouette(art, "#9a9188") : null;
-    g.save();
+    const art = await renderDesign(p.svg, Math.round(w), Math.round(h), p.color);
     if (p.rot === 90) {
+      g.save();
       g.translate(x + w / 2, y + h / 2);
       g.rotate(Math.PI / 2);
-      if (halo) for (const o of [[-1.5, 0], [1.5, 0], [0, -1.5], [0, 1.5]]) g.drawImage(halo, -h / 2 + o[0], -w / 2 + o[1], h, w);
       g.drawImage(art, -h / 2, -w / 2, h, w);
+      g.restore();
     } else {
-      if (halo) for (const o of [[-1.5, 0], [1.5, 0], [0, -1.5], [0, 1.5]]) g.drawImage(halo, x + o[0], y + o[1], w, h);
       g.drawImage(art, x, y, w, h);
     }
-    g.restore();
   }
-  return c;
-}
-
-// preview only: flat grey copy of a design, used as an outline so white ink reads on screen
-function silhouette(src, color) {
-  const c = cv(src.width, src.height), g = ctx(c);
-  g.drawImage(src, 0, 0);
-  const d = g.getImageData(0, 0, c.width, c.height);
-  const rgb = hex2rgb(color);
-  for (let i = 0; i < d.data.length; i += 4) {
-    if (d.data[i + 3] > 8) {
-      d.data[i] = rgb[0]; d.data[i + 1] = rgb[1]; d.data[i + 2] = rgb[2]; d.data[i + 3] = 255;
-    }
-  }
-  g.putImageData(d, 0, 0);
   return c;
 }
 
@@ -3190,9 +3168,7 @@ async function drawSection(placed, y0Cm, hCm, dpi) {
     const py = p.y + MARGIN;
     if (py + p.hCm <= y0Cm + 1e-9 || py >= y0Cm + hCm - 1e-9) continue;
     const x = p.x * cm, y = (py - y0Cm) * cm, w = p.wCm * cm, h = p.hCm * cm;
-    const art = p.rot === 90
-      ? await renderDesign(p.svg, Math.max(60, Math.round(h)), Math.max(60, Math.round(w)), p.color)
-      : await renderDesign(p.svg, Math.max(60, Math.round(w)), Math.max(60, Math.round(h)), p.color);
+    const art = await renderDesign(p.svg, Math.max(60, Math.round(w)), Math.max(60, Math.round(h)), p.color);
     if (p.rot === 90) {
       g.save();
       g.translate(x + w / 2, y + h / 2);
@@ -3220,16 +3196,13 @@ doNest = async function () {
   const dpi = pickDpi([FILM_W, used], 300, 26e6);
 
   // preview: transparent sheet over a checkerboard, so white designs still read
-  const sheet = await drawSheet(res.placed, used, dpi, true);
-  // the proof on screen is drawn at screen size, so its dashed cut boxes stay crisp
-  const previewDpi = Math.max(36, Math.round(1400 / (FILM_W / 2.54)));
-  const art = await drawSheet(res.placed, used, previewDpi, false);
-  const prev = cv(art.width, art.height);
+  const sheet = await drawSheet(res.placed, used, dpi, false);
+  const prev = cv(sheet.width, sheet.height);
   const pg = ctx(prev);
   pg.fillStyle = checkerPattern(pg);
   pg.fillRect(0, 0, prev.width, prev.height);
-  pg.drawImage(art, 0, 0);
-  drawGuides(pg, res.placed.map(p => ({ ...p, y: p.y + MARGIN })), previewDpi);
+  pg.drawImage(sheet, 0, 0);
+  drawGuides(pg, res.placed.map(p => ({ ...p, y: p.y + MARGIN })), dpi);
 
   state.sheet = { canvas: sheet, usedCm: used, waste, dpi, placed: res.placed };
   const plan = sectionPlan(used);
