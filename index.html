@@ -3199,10 +3199,25 @@ doNest = async function () {
   const used = res.used + 2 * MARGIN;
   const area = res.placed.reduce((a, p) => a + p.wCm * p.hCm, 0);
   const waste = 1 - area / (FILM_W * used);
-  const dpi = pickDpi([FILM_W, used], 300, 26e6);
+  /* 300 DPI is the print spec: allow up to 44 MP before it drops, and when it
+     does the UI shows the real number instead of pretending */
+  const dpi = pickDpi([FILM_W, used], 300, 44e6);
 
   // preview: transparent sheet over a checkerboard, so white designs still read
   const sheet = await drawSheet(res.placed, used, dpi, false);
+  /* optional cut line per copy, printed in the file itself (not just the preview) */
+  if ($("cutLine") && $("cutLine").checked) {
+    const sg = ctx(sheet);
+    const cm = dpi / 2.54;
+    sg.save();
+    sg.strokeStyle = "#1a1a1a";
+    sg.lineWidth = Math.max(1, cm * 0.04);
+    sg.setLineDash([Math.max(2, cm * 0.3), Math.max(2, cm * 0.25)]);
+    for (const p of res.placed) {
+      sg.strokeRect(p.x * cm, (p.y + MARGIN) * cm, p.wCm * cm, p.hCm * cm);
+    }
+    sg.restore();
+  }
   const prev = cv(sheet.width, sheet.height);
   const pg = ctx(prev);
   pg.fillStyle = checkerPattern(pg);
@@ -3218,6 +3233,7 @@ doNest = async function () {
       <div class="stat"><b>${(waste * 100).toFixed(1)}%</b><span>الهدر</span></div>
       <div class="stat"><b>${res.placed.length}</b><span>تصميم</span></div>
       <div class="stat"><b>${plan.n}</b><span>ملف للطبع</span></div>
+      <div class="stat"><b>${dpi}</b><span>DPI</span></div>
     </div>
     <div class="sheet-wrap"><img src="${prev.toDataURL("image/jpeg", 0.9)}"></div>
     <p class="hint">الفيلم عرضه ٥٨ سم، والمسافة بين التصاميم ${gap} سم، والدوران ${rot ? "مسموح" : "ممنوع"}. الخلفية المخططة دي للمعاينة بس — التصميم الأبيض بيبان عليها، وملف الطبع أبيض عادي.</p>`;
@@ -3281,10 +3297,10 @@ $("btnNest").onclick = doNest;
 (function () {
   const qs8 = new URLSearchParams(location.search);
   // tuning knobs (used by the calibration runs; the page keeps the defaults)
-  const P_EPS = parseFloat(qs8.get("eps") || "0.65");
-  const P_ITER = parseInt(qs8.get("relax") || "2");
+  const P_EPS = parseFloat(qs8.get("eps") || "0.3");
+  const P_ITER = parseInt(qs8.get("relax") || "1");
   const P_W = parseFloat(qs8.get("w") || "0.28");
-  const P_QTRES = parseFloat(qs8.get("qtres") || "1.2");
+  const P_QTRES = parseFloat(qs8.get("qtres") || "0.3");
   if (qs8.get("smooth") === "0") return;
 
   const ORIG_TRACE = trace;
@@ -3462,9 +3478,9 @@ $("btnNest").onclick = doNest;
 
   // a looser curve fit than the raw trace: long smooth runs instead of a pixel staircase
   const SMOOTH_OPT = {
-    ltres: 0.9, qtres: P_QTRES, pathomit: 4, rightangleenhance: false,
+    ltres: 0.2, qtres: P_QTRES, pathomit: 0, rightangleenhance: false,
     colorsampling: 0, numberofcolors: 2, mincolorratio: 0, colorquantcycles: 1,
-    blurradius: 0, strokewidth: 0, linefilter: true, scale: 1, roundcoords: 2,
+    blurradius: 0, strokewidth: 0, linefilter: false, scale: 1, roundcoords: 2,
     viewbox: true, desc: false,
   };
 
@@ -4143,7 +4159,193 @@ $("btnNest").onclick = doNest;
     return [best.x0 * k, best.y0 * k, (best.x1 + 1) * k, (best.y1 + 1) * k];
   }
 
+  /* the print area, found the honest way: locate the garment first, then take the
+     biggest ink blob inside it. Sleeve prints, the wall and props stay outside. */
+  function printQuad(im) {
+    const S = Math.min(1, 520 / Math.max(im.width, im.height));
+    const w = Math.max(40, Math.round(im.width * S)), h = Math.max(40, Math.round(im.height * S));
+    const c = cv(w, h), g = ctx(c);
+    g.drawImage(im, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data;
+    const n = w * h;
+    const med = (x0, y0, x1, y1) => {
+      const rs = [], gs = [], bs = [];
+      const step = Math.max(1, Math.round(Math.sqrt(((x1 - x0) * (y1 - y0)) / 3000)));
+      for (let y = y0; y < y1; y += step) for (let x = x0; x < x1; x += step) {
+        const i = (y * w + x) * 4; rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
+      }
+      const q = (a) => { a.sort((p2, q2) => p2 - q2); return a[a.length >> 1] || 0; };
+      return [q(rs), q(gs), q(bs)];
+    };
+    const mx = Math.round(w * 0.3), my = Math.round(h * 0.3);
+    const garment = med(mx, my, w - mx, h - my);
+    const gL = 0.299 * garment[0] + 0.587 * garment[1] + 0.114 * garment[2];
+    const gm = new Uint8Array(n);
+    for (let p = 0; p < n; p++) {
+      const i = p * 4, R = d[i], G = d[i + 1], B = d[i + 2];
+      const mxv = Math.max(R, G, B), mnv = Math.min(R, G, B);
+      const sat = mxv ? (mxv - mnv) / mxv : 0;
+      const dl = Math.abs((0.299 * R + 0.587 * G + 0.114 * B) - gL);
+      if (sat < 0.18 && dl < 70) gm[p] = 1;
+    }
+    const gmC = morph(gm, w, h, 4, true);
+    const rr = label(gmC, w, h);
+    /* the garment is one thing even when the print cuts a sleeve off the body:
+       keep every fabric region that is big enough to be part of it */
+    const gmIds = new Set();
+    let bigArea = 0;
+    for (const cp of rr.comps) if (cp.area >= n * 0.04) { gmIds.add(cp.id); bigArea += cp.area; }
+    if (bigArea < n * 0.08) return null;
+    const big = { id: -2, x0: 0, y0: 0, x1: w - 1, y1: h - 1 };
+    /* the garment as a solid shape: its own holes (the print) belong to it */
+    const solid = gmC.slice();
+    {
+      const bgm = new Uint8Array(n);
+      for (let p = 0; p < n; p++) bgm[p] = gmC[p] ? 0 : 1;
+      const rb = label(bgm, w, h);
+      const touch = new Uint8Array(rb.comps.length);
+      for (const cp of rb.comps) {
+        if (cp.x0 <= 0 || cp.y0 <= 0 || cp.x1 >= w - 1 || cp.y1 >= h - 1) touch[cp.id] = 1;
+      }
+      for (let p = 0; p < n; p++) if (bgm[p] && !touch[rb.lab[p]]) solid[p] = 1;
+    }
+    /* ink inside the garment: colour the fabric never has, or ink that is much darker.
+       A fold is the fabric's own hue at lower brightness, so it is not print. */
+    const gmx2 = Math.max(garment[0], garment[1], garment[2]);
+    const gmn2 = Math.min(garment[0], garment[1], garment[2]);
+    const gSat2 = gmx2 ? (gmx2 - gmn2) / gmx2 : 0;
+    const satCap2 = gSat2 < 0.12 ? Math.max(0.20, gSat2 + 0.15) : 0.26;
+    /* a fold is a smooth gradient: compare every pixel with its own neighbourhood,
+       so shading disappears and the print (much darker than its surroundings) stays */
+    const lum = new Float32Array(n);
+    for (let p = 0; p < n; p++) {
+      const i = p * 4;
+      lum[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    }
+    const sum = new Float64Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) {
+      let row = 0;
+      for (let x = 0; x < w; x++) {
+        row += lum[y * w + x];
+        sum[(y + 1) * (w + 1) + (x + 1)] = sum[y * (w + 1) + (x + 1)] + row;
+      }
+    }
+    const rw = Math.max(6, Math.round(Math.min(w, h) * 0.07));
+    const localMean = (x, y) => {
+      const x0 = Math.max(0, x - rw), y0 = Math.max(0, y - rw);
+      const x1 = Math.min(w - 1, x + rw), y1 = Math.min(h - 1, y + rw);
+      const a = sum[y0 * (w + 1) + x0], b2 = sum[y0 * (w + 1) + (x1 + 1)];
+      const c2 = sum[(y1 + 1) * (w + 1) + x0], d2 = sum[(y1 + 1) * (w + 1) + (x1 + 1)];
+      return (d2 - b2 - c2 + a) / Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1));
+    };
+    /* stay off the garment's own rim: its shadow against the wall is not print */
+    const inner = morph(solid, w, h, 6, false);
+    const ink = new Uint8Array(n);
+    for (let y = big.y0; y <= big.y1; y++) for (let x = big.x0; x <= big.x1; x++) {
+      const p = y * w + x;
+      if (!inner[p]) continue;
+      const i = p * 4, R = d[i], G = d[i + 1], B = d[i + 2];
+      const mxv = Math.max(R, G, B), mnv = Math.min(R, G, B);
+      const sat = mxv ? (mxv - mnv) / mxv : 0;
+      if (sat > satCap2 || lum[p] < localMean(x, y) * 0.62) ink[p] = 1;
+    }
+    /* anchor on the colour of the print (the design's own ink), then take in the
+       dark spray around it. A plain black print falls back to the old path. */
+    const cm = new Uint8Array(n);
+    for (let p = 0; p < n; p++) {
+      if (!gmIds.has(rr.lab[p])) continue;
+      const i = p * 4, R = d[i], G = d[i + 1], B = d[i + 2];
+      const mxv = Math.max(R, G, B), mnv = Math.min(R, G, B);
+      if (mxv && (mxv - mnv) / mxv > 0.28) cm[p] = 1;
+    }
+    const cc = morph(ink, w, h, 5, true);
+    const rc2 = label(cc, w, h);
+    /* the chest print sits in the middle: weight area by centrality so a sleeve
+       print never wins the frame */
+    const cx = w / 2, cy = h / 2, halfDiag = Math.hypot(cx, cy);
+    let cb = null, bestScore = 0;
+    for (const cp of rc2.comps) {
+      if (cp.area < n * 0.004) continue;
+      const mx2 = (cp.x0 + cp.x1) / 2, my2 = (cp.y0 + cp.y1) / 2;
+      const dn = Math.hypot(mx2 - cx, my2 - cy) / halfDiag;
+      const score = cp.area * (1 - 0.55 * dn);
+      if (score > bestScore) { bestScore = score; cb = cp; }
+    }
+    if (!cb) { window.__pqDbg = { bigArea, solidPx: solid.reduce((a, v) => a + v, 0), inkPx: ink.reduce((a, v) => a + v, 0), comps: rc2.comps.length, maxArea: rc2.comps.reduce((a, c) => Math.max(a, c.area), 0), n, garment, gL }; return null; }
+    window.__pqDbg = { bigArea, solidPx: solid.reduce((a, v) => a + v, 0), inkPx: ink.reduce((a, v) => a + v, 0), comps: rc2.comps.length, maxArea: cb.area, n };
+    const ex = Math.round(0.14 * Math.max(cb.x1 - cb.x0, cb.y1 - cb.y0));
+    let qx0 = Math.max(0, cb.x0 - ex), qy0 = Math.max(0, cb.y0 - ex);
+    let qx1 = Math.min(w - 1, cb.x1 + ex), qy1 = Math.min(h - 1, cb.y1 + ex);
+    for (let y = qy0; y <= qy1; y++) for (let x = qx0; x <= qx1; x++) {
+      const p = y * w + x;
+      if (!inner[p] || !ink[p]) continue;
+      if (x < qx0) qx0 = x; if (x > qx1) qx1 = x;
+      if (y < qy0) qy0 = y; if (y > qy1) qy1 = y;
+    }
+    const bl = { x0: qx0, y0: qy0, x1: qx1, y1: qy1 };
+    /* the frame must hold all the ink with a visible margin: 5% each side */
+    const pad = Math.round(0.05 * Math.max(bl.x1 - bl.x0, bl.y1 - bl.y0));
+    const k = 1 / S;
+    const x0 = Math.max(0, Math.round((bl.x0 - pad) * k)), y0 = Math.max(0, Math.round((bl.y0 - pad) * k));
+    const x1 = Math.min(im.width, Math.round((bl.x1 + pad) * k)), y1 = Math.min(im.height, Math.round((bl.y1 + pad) * k));
+    if ((x1 - x0) * (y1 - y0) > 0.8 * im.width * im.height) return null;
+    if ((x1 - x0) * (y1 - y0) < 0.01 * im.width * im.height) return null;
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  }
+
+  /* the print is the densest cluster of ink on the photo: a coarse density grid,
+     seeded at the busiest cell and grown through its neighbours. This keeps the
+     sleeves and the studio wall out of the frame even when the mask is wide. */
+  function densityBox(pts, W, H) {
+    const gw = 30, gh = Math.max(10, Math.round(30 * H / W));
+    const cnt = new Float32Array(gw * gh);
+    for (let i = 0; i < pts.length; i++) {
+      const gx = Math.min(gw - 1, Math.floor(pts[i][0] / W * gw));
+      const gy = Math.min(gh - 1, Math.floor(pts[i][1] / H * gh));
+      cnt[gy * gw + gx]++;
+    }
+    const sm = new Float32Array(gw * gh);
+    let bi = 0;
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+      let v = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+        v += cnt[ny * gw + nx];
+      }
+      sm[y * gw + x] = v;
+      if (v > sm[bi]) bi = y * gw + x;
+    }
+    if (!sm[bi]) return null;
+    const thr = sm[bi] * 0.22;
+    const seen = new Uint8Array(gw * gh), st = [bi];
+    seen[bi] = 1;
+    let x0 = gw, y0 = gh, x1 = -1, y1 = -1;
+    while (st.length) {
+      const i = st.pop(), gx = i % gw, gy = (i - gx) / gw;
+      if (gx < x0) x0 = gx; if (gx > x1) x1 = gx;
+      if (gy < y0) y0 = gy; if (gy > y1) y1 = gy;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = gx + dx, ny = gy + dy;
+        if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+        const j = ny * gw + nx;
+        if (seen[j] || sm[j] < thr) continue;
+        seen[j] = 1; st.push(j);
+      }
+    }
+    if (x1 < 0) return null;
+    const bw = W / gw, bh = H / gh;
+    return [Math.max(0, Math.round(x0 * bw)), Math.max(0, Math.round(y0 * bh)),
+            Math.min(W, Math.round((x1 + 1) * bw)), Math.min(H, Math.round((y1 + 1) * bh))];
+  }
+
   function suggestQuad(im) {
+    window.__printQuad = printQuad;
+    const pq = printQuad(im);
+    window.__pqOut = pq ? pq.map((p) => p.map(Math.round)) : null;
+    window.__pqSug = true;
+    if (!pq) { try { printQuad(im); } catch (e) { window.__pqErr = String(e && e.stack || e); } }
+    if (pq) return pq;
     const m = inkMask(im);
     if (m && m.pts.length >= 60) {
       let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
@@ -4156,6 +4358,10 @@ $("btnNest").onclick = doNest;
       const rawArea = Math.max(1, (x1 - x0) * (y1 - y0));
       /* the mask took in the garment or the background too: look for the busy part of the photo instead */
       if (rawArea > 0.45 * imgArea) {
+        const db = densityBox(m.pts, im.width, im.height);
+        if (db && (db[2] - db[0]) * (db[3] - db[1]) > 0.03 * imgArea) {
+          return [[db[0], db[1]], [db[2], db[1]], [db[2], db[3]], [db[0], db[3]]];
+        }
         const bb = busyBox(im);
         if (bb) {
           const bbArea = (bb[2] - bb[0]) * (bb[3] - bb[1]);
@@ -4598,12 +4804,17 @@ $("btnNest").onclick = doNest;
       const tilt = inkAngle(flat);
       if (Math.abs(tilt) > 0.2) flat = deskewCanvas(flat, tilt);
       state.flat = flat;
+      state.imgFull = state.img;
       state.img = flat;
+      state.subject = null;
       $("c-persp").classList.add("hidden");
-      await extractLayers(state.colorCount || 6);
+      await extractV2();
       $("c-work").scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) {
-      alert("حصلت مشكلة في الفرد: " + e.message);
+      /* never a blocking dialog on a phone: say it, log it, keep the page alive */
+      console.error("warp failed", e);
+      window.__lastErr = String(e && (e.stack || e.message) || e);
+      if (window.__toast) window.__toast("حصلت مشكلة في الفرد: " + e.message);
     }
     setBusy(false);
   }
@@ -4774,6 +4985,233 @@ $("btnNest").onclick = doNest;
     return out;
   }
 
+
+  /* sRGB -> CIE Lab (D65): "how far is this pixel from the fabric" is a
+     perceptual distance and not a raw RGB difference */
+  function rgb2lab(r, g, b) {
+    const f = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    const R = f(r), G = f(g), B = f(b);
+    let X = (R * 0.4124 + G * 0.3576 + B * 0.1805) / 0.95047;
+    let Y = (R * 0.2126 + G * 0.7152 + B * 0.0722);
+    let Z = (R * 0.0193 + G * 0.1192 + B * 0.9505) / 1.08883;
+    const t = (v) => (v > 0.008856 ? Math.cbrt(v) : 7.787 * v + 16 / 116);
+    X = t(X); Y = t(Y); Z = t(Z);
+    return [116 * Y - 16, 500 * (X - Y), 200 * (Y - Z)];
+  }
+
+  function localBgField(data, w, h) {
+    /* the window has to be about half the design, or the print itself becomes
+       the "background" inside a thick letter */
+    const cell = Math.max(8, Math.round(Math.min(w, h) / 6));
+    const gw = Math.ceil(w / cell), gh = Math.ceil(h / cell);
+    const R = new Float32Array(gw * gh), G = new Float32Array(gw * gh), B = new Float32Array(gw * gh);
+    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+      const rs = [], gs = [], bs = [];
+      for (let y = gy * cell; y < Math.min(h, (gy + 1) * cell); y += 2)
+        for (let x = gx * cell; x < Math.min(w, (gx + 1) * cell); x += 2) {
+          const i = (y * w + x) * 4;
+          rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]);
+        }
+      const q = (a) => { if (!a.length) return 0; a.sort((p2, q2) => p2 - q2); return a[a.length >> 1]; };
+      const k = gy * gw + gx;
+      R[k] = q(rs); G[k] = q(gs); B[k] = q(bs);
+    }
+    const R2 = R.slice(), G2 = G.slice(), B2 = B.slice();
+    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+      const rs = [], gs = [], bs = [];
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = gx + dx, ny = gy + dy;
+        if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+        const k = ny * gw + nx;
+        rs.push(R[k]); gs.push(G[k]); bs.push(B[k]);
+      }
+      const q = (a) => { a.sort((p2, q2) => p2 - q2); return a[a.length >> 1] || 0; };
+      const k = gy * gw + gx;
+      R2[k] = q(rs); G2[k] = q(gs); B2[k] = q(bs);
+    }
+    const at = (gx, gy) => {
+      const x0 = Math.max(0, Math.min(gw - 1, gx)), y0 = Math.max(0, Math.min(gh - 1, gy));
+      const k = y0 * gw + x0;
+      return [R2[k], G2[k], B2[k]];
+    };
+    return (x, y) => {
+      const fx = x / cell - 0.5, fy = y / cell - 0.5;
+      const x0 = Math.floor(fx), y0 = Math.floor(fy);
+      const tx = fx - x0, ty = fy - y0;
+      const a = at(x0, y0), b2 = at(x0 + 1, y0), c2 = at(x0, y0 + 1), d2 = at(x0 + 1, y0 + 1);
+      return [
+        (a[0] * (1 - tx) + b2[0] * tx) * (1 - ty) + (c2[0] * (1 - tx) + d2[0] * tx) * ty,
+        (a[1] * (1 - tx) + b2[1] * tx) * (1 - ty) + (c2[1] * (1 - tx) + d2[1] * tx) * ty,
+        (a[2] * (1 - tx) + b2[2] * tx) * (1 - ty) + (c2[2] * (1 - tx) + d2[2] * tx) * ty,
+      ];
+    };
+  }
+
+  /* colour centres seeded from the design's own ink (the most saturated pixels,
+     then the darkest, then farthest-point fill) instead of random k-means:
+     one orange stays one orange and does not split in two. */
+  function seededQuant(px, k) {
+    const n = px.length / 3;
+    const sat = new Float32Array(n), lum = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const r = px[i * 3], g = px[i * 3 + 1], b = px[i * 3 + 2];
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      sat[i] = mx ? (mx - mn) / mx : 0;
+      lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+    const idx = Array.from({ length: n }, (_, i) => i);
+    const seeds = [];
+    const near = (c) => seeds.some((s) => Math.hypot(s[0] - c[0], s[1] - c[1], s[2] - c[2]) < 40);
+    const bySat = idx.slice().sort((a, b) => sat[b] - sat[a]);
+    const step1 = Math.max(1, Math.floor(n / 600));
+    for (let q = 0; q < bySat.length && seeds.length < Math.ceil(k / 2); q += step1) {
+      const i = bySat[q];
+      if (sat[i] < 0.16) break;
+      const c = [px[i * 3], px[i * 3 + 1], px[i * 3 + 2]];
+      if (!near(c)) seeds.push(c);
+    }
+    const byLum = idx.slice().sort((a, b) => lum[a] - lum[b]);
+    const step2 = Math.max(1, Math.floor(n / 300));
+    for (let q = 0; q < byLum.length && seeds.length < k; q += step2) {
+      const i = byLum[q];
+      const c = [px[i * 3], px[i * 3 + 1], px[i * 3 + 2]];
+      if (!near(c)) seeds.push(c);
+      if (seeds.length >= k) break;
+    }
+    let guard = 0;
+    while (seeds.length < k && guard++ < 40) {
+      let best = -1, bd = -1;
+      for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 800))) {
+        let dm = Infinity;
+        for (const s of seeds) {
+          const d = (px[i * 3] - s[0]) ** 2 + (px[i * 3 + 1] - s[1]) ** 2 + (px[i * 3 + 2] - s[2]) ** 2;
+          if (d < dm) dm = d;
+        }
+        if (dm > bd) { bd = dm; best = i; }
+      }
+      if (best < 0 || bd < 400) break;
+      seeds.push([px[best * 3], px[best * 3 + 1], px[best * 3 + 2]]);
+    }
+    const cen = seeds.map((s) => s.slice());
+    const lab = new Int32Array(n);
+    for (let it = 0; it < 4; it++) {
+      const sum = cen.map(() => [0, 0, 0, 0]);
+      for (let i = 0; i < n; i++) {
+        let bi = 0, bd = Infinity;
+        for (let c = 0; c < cen.length; c++) {
+          const d = (px[i * 3] - cen[c][0]) ** 2 + (px[i * 3 + 1] - cen[c][1]) ** 2 + (px[i * 3 + 2] - cen[c][2]) ** 2;
+          if (d < bd) { bd = d; bi = c; }
+        }
+        lab[i] = bi;
+        const s2 = sum[bi];
+        s2[0] += px[i * 3]; s2[1] += px[i * 3 + 1]; s2[2] += px[i * 3 + 2]; s2[3]++;
+      }
+      for (let c = 0; c < cen.length; c++) if (sum[c][3]) cen[c] = [sum[c][0] / sum[c][3], sum[c][1] / sum[c][3], sum[c][2] / sum[c][3]];
+    }
+    return { cen, lab };
+  }
+
+
+  /* --- illumination equalization (a fold is light, not ink) ---
+     a) keep only fabric pixels: achromatic and close to the garment tone
+     b) build a coarse illumination field from those, inpaint the cells the print
+        covers, blur it hard
+     c) divide the photo by that field: folds flatten out and the print's own
+        colours come back to their true values */
+  function illumCorrect(data, w, h, garment) {
+    const gL = 0.299 * garment[0] + 0.587 * garment[1] + 0.114 * garment[2];
+    const gmx = Math.max(garment[0], garment[1], garment[2]);
+    const gmn = Math.min(garment[0], garment[1], garment[2]);
+    const gSat = gmx ? (gmx - gmn) / gmx : 0;
+    const satCap = gSat < 0.12 ? Math.max(0.16, gSat + 0.12) : 0.20;
+    const isFabric = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) {
+      const i = p * 4, r = data[i], g = data[i + 1], b = data[i + 2];
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      const sat = mx ? (mx - mn) / mx : 0;
+      const dl = Math.abs((0.299 * r + 0.587 * g + 0.114 * b) - gL);
+      if (sat < satCap && dl < 90) isFabric[p] = 1;
+    }
+    const cells = 26;
+    const cw = Math.max(1, Math.round(w / cells)), ch = Math.max(1, Math.round(h / cells));
+    const gw = Math.ceil(w / cw), gh = Math.ceil(h / ch);
+    const FR = new Float32Array(gw * gh).fill(-1), FG = new Float32Array(gw * gh).fill(-1), FB = new Float32Array(gw * gh).fill(-1);
+    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+      const rs = [], gs = [], bs = [];
+      for (let y = gy * ch; y < Math.min(h, (gy + 1) * ch); y += 2)
+        for (let x = gx * cw; x < Math.min(w, (gx + 1) * cw); x += 2) {
+          const p = y * w + x;
+          if (!isFabric[p]) continue;
+          const i = p * 4;
+          rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]);
+        }
+      if (rs.length < 12) continue;
+      const q = (a) => { a.sort((p2, q2) => p2 - q2); return a[a.length >> 1]; };
+      const k = gy * gw + gx;
+      FR[k] = q(rs); FG[k] = q(gs); FB[k] = q(bs);
+    }
+    const known = (k) => FR[k] >= 0;
+    for (let pass = 0; pass < 60; pass++) {
+      let empty = 0;
+      const NR = FR.slice(), NG = FG.slice(), NB = FB.slice();
+      for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+        const k = gy * gw + gx;
+        if (known(k)) continue;
+        let sr = 0, sg = 0, sb = 0, n = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = gx + dx, ny = gy + dy;
+          if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+          const k2 = ny * gw + nx;
+          if (!known(k2)) continue;
+          sr += FR[k2]; sg += FG[k2]; sb += FB[k2]; n++;
+        }
+        if (n) { NR[k] = sr / n; NG[k] = sg / n; NB[k] = sb / n; }
+        else empty++;
+      }
+      FR.set(NR); FG.set(NG); FB.set(NB);
+      if (!empty) break;
+    }
+    for (let pass = 0; pass < 6; pass++) {
+      const NR = FR.slice(), NG = FG.slice(), NB = FB.slice();
+      for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+        let sr = 0, sg = 0, sb = 0, n = 0;
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+          const nx = gx + dx, ny = gy + dy;
+          if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+          const k2 = ny * gw + nx;
+          if (FR[k2] < 0) continue;
+          sr += FR[k2]; sg += FG[k2]; sb += FB[k2]; n++;
+        }
+        if (n) { NR[gy * gw + gx] = sr / n; NG[gy * gw + gx] = sg / n; NB[gy * gw + gx] = sb / n; }
+      }
+      FR.set(NR); FG.set(NG); FB.set(NB);
+    }
+    const at = (gx, gy) => {
+      const x0 = Math.max(0, Math.min(gw - 1, gx)), y0 = Math.max(0, Math.min(gh - 1, gy));
+      const k = y0 * gw + x0;
+      return [FR[k] > 0 ? FR[k] : garment[0], FG[k] > 0 ? FG[k] : garment[1], FB[k] > 0 ? FB[k] : garment[2]];
+    };
+    const out = new Uint8ClampedArray(data.length);
+    const tgt = [garment[0], garment[1], garment[2]];
+    for (let y = 0; y < h; y++) {
+      const fy = y / ch - 0.5, y0 = Math.floor(fy), ty = fy - y0;
+      for (let x = 0; x < w; x++) {
+        const fx = x / cw - 0.5, x0 = Math.floor(fx), tx = fx - x0;
+        const a = at(x0, y0), b2 = at(x0 + 1, y0), c2 = at(x0, y0 + 1), d2 = at(x0 + 1, y0 + 1);
+        const ir = (a[0] * (1 - tx) + b2[0] * tx) * (1 - ty) + (c2[0] * (1 - tx) + d2[0] * tx) * ty;
+        const ig = (a[1] * (1 - tx) + b2[1] * tx) * (1 - ty) + (c2[1] * (1 - tx) + d2[1] * tx) * ty;
+        const ib = (a[2] * (1 - tx) + b2[2] * tx) * (1 - ty) + (c2[2] * (1 - tx) + d2[2] * tx) * ty;
+        const p = y * w + x, i = p * 4;
+        const kr = tgt[0] / Math.max(8, ir), kg = tgt[1] / Math.max(8, ig), kb = tgt[2] / Math.max(8, ib);
+        out[i] = Math.min(255, data[i] * kr);
+        out[i + 1] = Math.min(255, data[i + 1] * kg);
+        out[i + 2] = Math.min(255, data[i + 2] * kb);
+        out[i + 3] = data[i + 3];
+      }
+    }
+    return out;
+  }
+
   async function extractLayers(kWant) {
     const im = state.img;
     const box = findDesign(im) || { x: 0, y: 0, w: im.width, h: im.height };
@@ -4783,7 +5221,7 @@ $("btnNest").onclick = doNest;
     const w = Math.max(32, Math.round(box.w * S)), h = Math.max(32, Math.round(box.h * S));
     const c = cv(w, h), g = ctx(c);
     g.drawImage(im, box.x, box.y, box.w, box.h, 0, 0, w, h);
-    const data = g.getImageData(0, 0, w, h).data;
+    let data = g.getImageData(0, 0, w, h).data;
 
     // 1) the garment itself is not ink: anything close to the fabric colour goes,
     //    which is what keeps a dark navy that differs only in hue
@@ -4792,141 +5230,201 @@ $("btnNest").onclick = doNest;
     let bgPx = 0;
     if (bgMask) for (let p = 0; p < w * h; p++) bgPx += bgMask[p];
     state.bgInfo = bg ? { color: bg.color, share: bg.share, px: bgPx, pct: Math.round(1000 * bgPx / (w * h)) / 10 } : null;
-    const inkIdx = [];
-    for (let p = 0; p < w * h; p++) {
-      if (bgMask && bgMask[p]) continue;
-      const r = data[p * 4], g2 = data[p * 4 + 1], b2 = data[p * 4 + 2];
-      /* the fabric itself is never ink, even when a flat page background was found */
-      if (!state.keepBg) {
-        /* fabric keeps its hue when it folds or catches the light, print does not */
-        const kr = r / Math.max(6, garment[0]), kg = g2 / Math.max(6, garment[1]), kb = b2 / Math.max(6, garment[2]);
-        const kmax = Math.max(kr, kg, kb), kmin = Math.min(kr, kg, kb);
-        const mxv = Math.max(r, g2, b2), mnv = Math.min(r, g2, b2);
-        const sat = mxv ? (mxv - mnv) / mxv : 0;
-        const dr = r - garment[0], dg = g2 - garment[1], db = b2 - garment[2];
-        const near = Math.sqrt(0.9 * dr * dr + 1.1 * dg * dg + 0.9 * db * db) <= 44;
-        const fabric = (kmax / Math.max(0.02, kmin)) < 1.45 && kmax < 1.85 && kmax > 0.28 && sat < 0.18;
-        if (state.invert) { if (!(near || fabric)) continue; }
-        else if (near || fabric) continue;
+    /* ---- the recipe: coarse mask -> illumination field -> flat -> final mask ---- */
+    const TT = { t: performance.now(), out: {} };
+    const lap = (k) => { const n2 = performance.now(); TT.out[k] = Math.round(n2 - TT.t); TT.t = n2; };
+    state.__t = TT.out;
+    const N = w * h;
+    const cMax = (p) => Math.max(data[p * 4], data[p * 4 + 1], data[p * 4 + 2]) / 255;
+    const cSat = (p) => {
+      const r = data[p * 4], g = data[p * 4 + 1], b = data[p * 4 + 2];
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      return mx ? (mx - mn) / mx : 0;
+    };
+    const coarse = new Uint8Array(N);
+    for (let p = 0; p < N; p++) coarse[p] = ((cSat(p) > 0.25 && cMax(p) > 0.25) || cMax(p) < 0.55) ? 1 : 0;
+
+    lap('coarse');
+    /* normalized convolution: the light under the print is interpolated from the
+       fabric around it, so dividing by it removes folds and studio shading */
+    const sigma = Math.max(3, Math.round(0.06 * w));
+    const gaussK = (sg) => {
+      const rad = Math.max(1, Math.ceil(sg * 3));
+      const k = new Float32Array(rad * 2 + 1);
+      let sum = 0;
+      for (let i = -rad; i <= rad; i++) { const v = Math.exp(-(i * i) / (2 * sg * sg)); k[i + rad] = v; sum += v; }
+      for (let i = 0; i < k.length; i++) k[i] /= sum;
+      return { k, rad };
+    };
+    const blur1 = (src, gw, gh, sg) => {
+      const { k, rad } = gaussK(sg);
+      const tmp = new Float32Array(gw * gh), out = new Float32Array(gw * gh);
+      for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+        let v = 0;
+        for (let i = -rad; i <= rad; i++) {
+          const xx = x + i;
+          if (xx < 0 || xx >= gw) continue;
+          v += src[y * gw + xx] * k[i + rad];
+        }
+        tmp[y * gw + x] = v;
       }
-      inkIdx.push(p);
+      for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+        let v = 0;
+        for (let i = -rad; i <= rad; i++) {
+          const yy = y + i;
+          if (yy < 0 || yy >= gh) continue;
+          v += tmp[yy * gw + x] * k[i + rad];
+        }
+        out[y * gw + x] = v;
+      }
+      return out;
+    };
+    lap('bodyPrep');
+    /* the convolution runs on a reduced grid (it is a light field, it has no
+       detail to lose) and is sampled back bilinearly: same numbers, ~20x faster */
+    const f = Math.max(1, Math.ceil(Math.max(w, h) / 220));
+    const sw = Math.max(8, Math.round(w / f)), sh = Math.max(8, Math.round(h / f));
+    const sN = sw * sh;
+    const sW = new Float32Array(sN);
+    const sCh = [new Float32Array(sN), new Float32Array(sN), new Float32Array(sN)];
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+      const px0 = Math.min(w - 1, x * f), py0 = Math.min(h - 1, y * f);
+      const p = py0 * w + px0, k = y * sw + x;
+      sW[k] = coarse[p] ? 0 : 1;
+      sCh[0][k] = data[p * 4] / 255 * sW[k];
+      sCh[1][k] = data[p * 4 + 1] / 255 * sW[k];
+      sCh[2][k] = data[p * 4 + 2] / 255 * sW[k];
     }
+    const sg2 = Math.max(2, sigma / f);
+    const sB = blur1(sW, sw, sh, sg2);
+    const sIl = sCh.map((ch) => {
+      const b = blur1(ch, sw, sh, sg2);
+      for (let k = 0; k < sN; k++) b[k] = b[k] / Math.max(0.02, sB[k]);
+      return b;
+    });
+    const sampleIl = (x, y, c) => {
+      const fx = x / f - 0.5, fy = y / f - 0.5;
+      const x0 = Math.max(0, Math.min(sw - 1, Math.floor(fx))), y0 = Math.max(0, Math.min(sh - 1, Math.floor(fy)));
+      const x1 = Math.min(sw - 1, x0 + 1), y1 = Math.min(sh - 1, y0 + 1);
+      const tx = Math.max(0, Math.min(1, fx - x0)), ty = Math.max(0, Math.min(1, fy - y0));
+      const a = sIl[c][y0 * sw + x0], b2 = sIl[c][y0 * sw + x1], c2 = sIl[c][y1 * sw + x0], d2 = sIl[c][y1 * sw + x1];
+      return (a * (1 - tx) + b2 * tx) * (1 - ty) + (c2 * (1 - tx) + d2 * tx) * ty;
+    };
+    const flat = new Float32Array(N * 3);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      for (let c = 0; c < 3; c++) {
+        const v = (data[p * 4 + c] / 255) / Math.max(0.05, sampleIl(x, y, c));
+        flat[p * 3 + c] = Math.min(1.2, v);
+      }
+    }
+    lap('illumFlat');
+    const rawMask = new Float32Array(N);
+    for (let p = 0; p < N; p++) {
+      const r = flat[p * 3], g = flat[p * 3 + 1], b = flat[p * 3 + 2];
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      const sat = mx ? (mx - mn) / mx : 0;
+      rawMask[p] = ((sat > 0.18 && mx > 0.15) || mx < 0.55) ? 1 : 0;
+    }
+    const soft = blur1(rawMask, w, h, 1);
+    const maskN = new Uint8Array(N);
+    for (let p = 0; p < N; p++) maskN[p] = soft[p] > 0.4 ? 1 : 0;
+    {
+      const { lab, comps } = label(maskN, w, h);
+      const keepIds = new Set(comps.filter((cp) => cp.area >= 6).map((cp) => cp.id));
+      for (let p = 0; p < N; p++) if (maskN[p] && !keepIds.has(lab[p])) maskN[p] = 0;
+    }
+    lap('maskFinal');
+    /* the garment body is the only place the print can be: anything outside it
+       (studio wall, props) is not ink, whatever colour it has */
+    {
+      const gL0 = 0.299 * garment[0] + 0.587 * garment[1] + 0.114 * garment[2];
+      const gmx0 = Math.max(garment[0], garment[1], garment[2]);
+      const gmn0 = Math.min(garment[0], garment[1], garment[2]);
+      const gSat0 = gmx0 ? (gmx0 - gmn0) / gmx0 : 0;
+      const satCap0 = gSat0 < 0.12 ? Math.max(0.16, gSat0 + 0.12) : 0.20;
+      const fab = new Uint8Array(N);
+      for (let p = 0; p < N; p++) {
+        const r = data[p * 4], g2 = data[p * 4 + 1], b2 = data[p * 4 + 2];
+        const mx = Math.max(r, g2, b2), mn = Math.min(r, g2, b2);
+        const sat = mx ? (mx - mn) / mx : 0;
+        const dl = Math.abs((0.299 * r + 0.587 * g2 + 0.114 * b2) - gL0);
+        if (sat < satCap0 && dl < 95) fab[p] = 1;
+      }
+      const fabC = morph(fab, w, h, 6, true);
+      const rb = label(fabC, w, h);
+      let body = null;
+      for (const cp of rb.comps) if (!body || cp.area > body.area) body = cp;
+      if (body) {
+        const bodyM = new Uint8Array(N);
+        for (let p = 0; p < N; p++) if (rb.lab[p] === body.id) bodyM[p] = 1;
+        const bgm = new Uint8Array(N);
+        for (let p = 0; p < N; p++) bgm[p] = bodyM[p] ? 0 : 1;
+        const rb2 = label(bgm, w, h);
+        const touch = new Uint8Array(rb2.comps.length);
+        for (const cp of rb2.comps) {
+          if (cp.x0 <= 0 || cp.y0 <= 0 || cp.x1 >= w - 1 || cp.y1 >= h - 1) touch[cp.id] = 1;
+        }
+        for (let p = 0; p < N; p++) if (bgm[p] && !touch[rb2.lab[p]]) bodyM[p] = 1;
+        let cut = 0;
+        for (let p = 0; p < N; p++) if (!bodyM[p]) { if (maskN[p]) cut++; maskN[p] = 0; coarse[p] = 0; }
+        state.bodyCut = cut;
+      }
+    }
+    lap('bodyCut');
+    const inkIdx = [];
+    for (let p = 0; p < N; p++) if (maskN[p]) inkIdx.push(p);
     if (inkIdx.length < 200) { await runExtract(22, 0); return; }
     const px = new Float32Array(inkIdx.length * 3);
     for (let i = 0; i < inkIdx.length; i++) {
       const p = inkIdx[i];
-      px[i * 3] = data[p * 4]; px[i * 3 + 1] = data[p * 4 + 1]; px[i * 3 + 2] = data[p * 4 + 2];
+      px[i * 3] = flat[p * 3] * 255; px[i * 3 + 1] = flat[p * 3 + 1] * 255; px[i * 3 + 2] = flat[p * 3 + 2] * 255;
     }
-    // 2) cluster only the ink at the widest setting, then merge similar colours
-    const k = 8;
-    const { cen, lab } = kmeans(px, k, 12);
-    const counts = new Array(k).fill(0);
-    for (let i = 0; i < inkIdx.length; i++) counts[lab[i]]++;
-    const totalInk = inkIdx.length;
-    const TOL = Math.max(2, Math.min(34, state.mergeTol == null ? 14 : state.mergeTol));
-    const dcol = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-    /* only shades of the same colour merge. Two different colour families never do,
-       whatever the slider says (lemon yellow stays away from orange). */
-    const hsl = (c2) => {
-      const r = c2[0] / 255, g2 = c2[1] / 255, b2 = c2[2] / 255;
-      const mx = Math.max(r, g2, b2), mn = Math.min(r, g2, b2), dd = mx - mn;
-      const l = (mx + mn) / 2;
-      const sat = dd ? dd / (1 - Math.abs(2 * l - 1) || 1) : 0;
-      let h = 0;
-      if (dd) {
-        if (mx === r) h = ((g2 - b2) / dd) % 6;
-        else if (mx === g2) h = (b2 - r) / dd + 2;
-        else h = (r - g2) / dd + 4;
-        h *= 60;
-        if (h < 0) h += 360;
-      }
-      return { h, s: Math.min(1, sat), l };
-    };
-    const sameFamily = (a, b2) => {
-      const A = hsl(a), B = hsl(b2);
-      if (A.s < 0.12 || B.s < 0.12) {
-        if (A.s < 0.12 && B.s < 0.12) return Math.abs(A.l - B.l) < 0.05;
-        return false;
-      }
-      let dh = Math.abs(A.h - B.h);
-      if (dh > 180) dh = 360 - dh;
-      return dh < 12 && Math.abs(A.s - B.s) < 0.15 && Math.abs(A.l - B.l) < 0.10;
-    };
-    const cl = [];
-    for (let ci = 0; ci < k; ci++) if (counts[ci]) cl.push({ ci, color: cen[ci].map((v) => Math.round(v)), n: counts[ci] });
-    cl.sort((a, b) => b.n - a.n);
-    const groups = [];
-    for (const c2 of cl) {
-      const near = groups.find((G) => dcol(G.color, c2.color) < TOL && sameFamily(G.color, c2.color));
-      if (near) { near.n += c2.n; near.cis.push(c2.ci); }
-      else groups.push({ color: c2.color.slice(), n: c2.n, cis: [c2.ci] });
-    }
-    // a colour that only exists as scattered specks is anti-aliasing, not a print colour
-    const byCl = new Map();
-    for (let i = 0; i < inkIdx.length; i++) {
-      const k2 = lab[i];
-      if (!byCl.has(k2)) byCl.set(k2, []);
-      byCl.get(k2).push(inkIdx[i]);
-    }
-    const speck = new Set();
-    for (const G of groups) {
-      if (G.n / totalInk >= 0.06) continue;
-      const m2 = new Uint8Array(w * h);
-      for (const ci of G.cis) { const arr = byCl.get(ci) || []; for (let q = 0; q < arr.length; q++) m2[arr[q]] = 1; }
-      const rr = label(m2, w, h);
-      let mx2 = 0;
-      for (const cp of rr.comps) if (cp.area > mx2) mx2 = cp.area;
-      if (mx2 < totalInk * 0.006) speck.add(G);
-    }
-    const MIN = Math.max(24, totalInk * 0.006);
-    let keep = groups.filter((G) => G.n >= MIN && !speck.has(G));
-    const tiny = groups.filter((G) => G.n < MIN || speck.has(G));
-    if (!keep.length) keep = [groups[0]];
-    for (const t of tiny) {
-      let best = keep[0], bd = Infinity;
-      for (const G of keep) { const dd = dcol(G.color, t.color); if (dd < bd) { bd = dd; best = G; } }
-      best.n += t.n; best.cis = best.cis.concat(t.cis);
-    }
-    keep.sort((a, b) => b.n - a.n);
-    while (keep.length > 6) {
-      const last = keep.pop();
-      let best = keep[0], bd = Infinity;
-      for (const G of keep) { const dd = dcol(G.color, last.color); if (dd < bd) { bd = dd; best = G; } }
-      best.n += last.n; best.cis = best.cis.concat(last.cis);
-    }
-    keep.sort((a, b) => b.n - a.n);
-    /* the same ink photographed across a fold comes back as several shades: print it as one flat colour */
-    if (state.flatColors !== false) {
-      const hsl = (c) => {
-        const r = c[0] / 255, g = c[1] / 255, b = c[2] / 255;
-        const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
-        let h = 0, sat = 0;
-        if (d > 1e-6) {
-          sat = d / (1 - Math.abs(2 * l - 1));
-          if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4;
-          h *= 60; if (h < 0) h += 360;
+    lap('kmeansPrep');
+    const K3 = [[0.95, 0.45, 0.25], [0.06, 0.06, 0.06], [0.98, 0.85, 0.80]].map((c) => c.map((v) => v * 255));
+    const cen3 = K3.map((c) => c.slice());
+    const lab3 = new Int32Array(inkIdx.length);
+    for (let it = 0; it < 15; it++) {
+      const acc = cen3.map(() => [0, 0, 0, 0]);
+      for (let i = 0; i < inkIdx.length; i++) {
+        let bi = 0, bd = Infinity;
+        for (let c = 0; c < cen3.length; c++) {
+          const d = (px[i * 3] - cen3[c][0]) ** 2 + (px[i * 3 + 1] - cen3[c][1]) ** 2 + (px[i * 3 + 2] - cen3[c][2]) ** 2;
+          if (d < bd) { bd = d; bi = c; }
         }
-        return [h, sat, l];
-      };
-      const fam = [];
-      for (const G of keep) {
-        const [h1, s1, l1] = hsl(G.color);
-        const f = fam.find((F) => {
-          const [h2, s2, l2] = hsl(F.color);
-          const dh = Math.min(Math.abs(h1 - h2), 360 - Math.abs(h1 - h2));
-          const grey = s1 < 0.14 && s2 < 0.14;
-          return (dh < 18 || grey) && Math.abs(s1 - s2) < 0.28 && Math.abs(l1 - l2) < 0.42;
-        });
-        if (f) { f.members.push(G); f.sum[0] += G.color[0] * G.n; f.sum[1] += G.color[1] * G.n; f.sum[2] += G.color[2] * G.n; f.n += G.n; }
-        else fam.push({ color: G.color.slice(), members: [G], sum: [G.color[0] * G.n, G.color[1] * G.n, G.color[2] * G.n], n: G.n });
+        lab3[i] = bi;
+        const a2 = acc[bi];
+        a2[0] += px[i * 3]; a2[1] += px[i * 3 + 1]; a2[2] += px[i * 3 + 2]; a2[3]++;
       }
-      /* flat colour = the pixel-weighted mean of the family: the region keeps its true colour
-         while the light gradient across it goes away */
-      for (const F of fam) {
-        const flat = [0, 1, 2].map((i) => Math.max(0, Math.min(255, Math.round(F.sum[i] / Math.max(1, F.n)))));
-        for (const G of F.members) G.color = flat.slice();
-      }
+      for (let c = 0; c < cen3.length; c++) if (acc[c][3]) cen3[c] = [acc[c][0] / acc[c][3], acc[c][1] / acc[c][3], acc[c][2] / acc[c][3]];
     }
+    lap('kmeans');
+    /* layer colour = median of the flat pixels in the eroded core: a mean pulls the
+       colour towards the pale edge, and that is what made the mud */
+    lap('medianPrep');
+    const totalInk = inkIdx.length;
+    const groups = [];
+    for (let c = 0; c < 3; c++) {
+      const memberIdx = [];
+      for (let i = 0; i < inkIdx.length; i++) if (lab3[i] === c) memberIdx.push(inkIdx[i]);
+      if (memberIdx.length < 30) continue;
+      const m = new Uint8Array(N);
+      for (const p of memberIdx) m[p] = 1;
+      const core = morph(m, w, h, 2, false);
+      const rs = [], gs = [], bs = [];
+      for (const p of memberIdx) {
+        if (!core[p]) continue;
+        rs.push(flat[p * 3] * 255); gs.push(flat[p * 3 + 1] * 255); bs.push(flat[p * 3 + 2] * 255);
+      }
+      const med = (a) => { if (!a.length) return 0; a.sort((p2, q2) => p2 - q2); return a[a.length >> 1]; };
+      const col = rs.length > 20
+        ? [Math.round(med(rs)), Math.round(med(gs)), Math.round(med(bs))]
+        : cen3[c].map((v) => Math.round(v));
+      groups.push({ color: col, n: memberIdx.length, cis: [c], memberIdx });
+    }
+    if (!groups.length) { await runExtract(22, 0); return; }
+    state.mergeInfo = { tol: 0, raw: 3, kept: groups.length, folded: 0, capped: true, speck: 0, recipe: true };
+    const keep = groups;
     const layers = keep.map((G) => ({ color: G.color, share: G.n / totalInk, ci2: G.cis }));
     state.mergeInfo = { tol: TOL, raw: cl.length, kept: layers.length, folded: tiny.length, capped: keep.length >= 6, speck: speck.size };
     if (!layers.length) { await runExtract(22, 0); return; }
@@ -4942,12 +5440,20 @@ $("btnNest").onclick = doNest;
       const L = layers[li];
       const m = new Uint8Array(w * h);
       for (let p = 0; p < w * h; p++) if (layerOf[p] === li) m[p] = 1;
-      const cleaned = cleanMask(m, w, h);
+      let cleaned = cleanMask(m, w, h);
+      cleaned = closeMask(cleaned, w, h, state.closeR == null ? 3 : +state.closeR);
+      cleaned = fillThinHoles(cleaned, w, h, 8);
+      /* growth before tracing, off by default: at 1 the per-layer masks overlap and
+         the union loses dark pixels, so it needs a union-level grow, not per layer */
+      const eg = state.edgeGrow == null ? 0 : +state.edgeGrow;
+      if (eg > 0) cleaned = morph(cleaned, w, h, eg, true);
       let cnt = 0;
       for (let p = 0; p < w * h; p++) { if (cleaned[p]) { union[p] = 1; cnt++; } }
       if (cnt < 30) continue;
+      lap('L' + li + 'mask');
       const can = maskToCanvas(cleaned, w, h);
       const svg = trace(can);
+      lap('L' + li + 'trace');
       const ds = (svg.match(/<path[^>]*fill="rgb\(0,0,0\)"[^>]*d="([^"]*)"/g) || [])
         .map((s) => (s.match(/d="([^"]*)"/) || [, ""])[1]).filter(Boolean);
       out.push({ id: "L" + li, color: L.color.slice(), on: true, share: L.share, d: ds.join(""), mask: cleaned });
@@ -4988,6 +5494,58 @@ $("btnNest").onclick = doNest;
     const keep = new Set(comps.filter((cp) => cp.area >= minArea).map((cp) => cp.id));
     const out = new Uint8Array(n);
     for (let p = 0; p < n; p++) if (m[p] && keep.has(lab[p])) out[p] = 1;
+    return out;
+  }
+
+  /* box morphology: closing seals the light streak that runs across the print,
+     and a thin enclosed gap is the print's own highlight, never transparency */
+  function morph(m, w, h, r, dilate) {
+    const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = dilate ? 0 : 1;
+      const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+      for (let xx = x0; xx <= x1; xx++) {
+        const s = m[y * w + xx];
+        if (dilate) { if (s) { v = 1; break; } } else if (!s) { v = 0; break; }
+      }
+      tmp[y * w + x] = v;
+    }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = dilate ? 0 : 1;
+      const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+      for (let yy = y0; yy <= y1; yy++) {
+        const s = tmp[yy * w + x];
+        if (dilate) { if (s) { v = 1; break; } } else if (!s) { v = 0; break; }
+      }
+      out[y * w + x] = v;
+    }
+    return out;
+  }
+  function closeMask(m, w, h, r) {
+    if (!(r > 0)) return m;
+    return morph(morph(m, w, h, r, true), w, h, r, false);
+  }
+  function fillThinHoles(m, w, h, maxThick) {
+    const n = w * h;
+    const bg = new Uint8Array(n);
+    for (let p = 0; p < n; p++) bg[p] = m[p] ? 0 : 1;
+    const { lab, comps } = label(bg, w, h);
+    if (!comps.length) return m;
+    let e = bg;
+    for (let k = 0; k < maxThick; k++) e = morph(e, w, h, 1, false);
+    const thick = new Set();
+    for (let p = 0; p < n; p++) if (e[p]) thick.add(lab[p]);
+    const ok = new Uint8Array(comps.length);
+    for (const cp of comps) {
+      if (thick.has(cp.id)) continue;
+      if (cp.x0 <= 0 || cp.y0 <= 0 || cp.x1 >= w - 1 || cp.y1 >= h - 1) continue;
+      if (cp.area > n * 0.08) continue;
+      ok[cp.id] = 1;
+    }
+    let filled = 0;
+    const out = m.slice();
+    for (let p = 0; p < n; p++) if (bg[p] && ok[lab[p]]) { out[p] = 1; filled++; }
+    state.holeFilled = (state.holeFilled || 0) + filled;
     return out;
   }
 
@@ -5264,6 +5822,8 @@ $("btnNest").onclick = doNest;
     try {
       const url = URL.createObjectURL(file);
       state.img = await loadImg(url);
+      /* the photo as the customer sent it: the extraction works on this, whole */
+      state.imgOrig = state.img;
       state.flat = null;
       state.film = []; state.sheet = null; state.layers = null; state.editMask = null;
       $("c-film").classList.add("hidden"); $("c-dl").classList.add("hidden");
@@ -5318,6 +5878,638 @@ $("btnNest").onclick = doNest;
   window.__persp = () => ({ quad: QUAD, sug: SUG, doubt: DOUBT, manual: MANUAL, k: view.k, s: view.s, ox: view.ox, oy: view.oy });
   window.__cropMode = () => CROPMODE;
   window.__shotWarn = () => { const w = $("shotWarn"); return w && !w.classList.contains("hidden") ? w.textContent : ""; };
+
+  /* ================= the extraction module (from the calibration run) =================
+     photo -> flat 3-colour layers -> vector contours + subjectMask, pure JS.
+     v4: the garment constraint lives inside the module; the photo goes in whole. */
+// DTF design extraction: photo -> flat 3-colour layers -> vector DTFX_contours.
+// Pure JS, no dependencies. Input: RGBA Uint8Array + width/height.
+
+const DTFX_clamp = (v,a,b)=> v<a?a:(v>b?b:v);
+
+function DTFX_gaussKernel(sigma){
+  const r = Math.max(1, Math.ceil(sigma*3));
+  const k = new Float32Array(2*r+1); let s=0;
+  for(let i=-r;i<=r;i++){ const v=Math.exp(-(i*i)/(2*sigma*sigma)); k[i+r]=v; s+=v; }
+  for(let i=0;i<k.length;i++) k[i]/=s;
+  return {k, r};
+}
+function DTFX_blur1D(src, W, H, sigma, horizontal){
+  const {k,r}=DTFX_gaussKernel(sigma);
+  const out=new Float32Array(W*H);
+  if(horizontal){
+    for(let y=0;y<H;y++){ const row=y*W;
+      for(let x=0;x<W;x++){ let acc=0;
+        for(let i=-r;i<=r;i++){ const xx=DTFX_clamp(x+i,0,W-1); acc+=src[row+xx]*k[i+r]; }
+        out[row+x]=acc; } }
+  } else {
+    for(let y=0;y<H;y++){ const row=y*W;
+      for(let x=0;x<W;x++){ let acc=0;
+        for(let i=-r;i<=r;i++){ const yy=DTFX_clamp(y+i,0,H-1); acc+=src[yy*W+x]*k[i+r]; }
+        out[row+x]=acc; } }
+  }
+  return out;
+}
+function DTFX_blur(src,W,H,sigma){ return DTFX_blur1D(DTFX_blur1D(src,W,H,sigma,true),W,H,sigma,false); }
+
+// Coarse-grid normalized convolution: estimates a smooth field over the whole image
+// using only the "good" pixels, then bilinear-upsamples. ~20x faster than full-res.
+function DTFX_fieldEstimate(vals, weights, W, H, block){
+  const bw=Math.ceil(W/block), bh=Math.ceil(H/block);
+  const num=[new Float32Array(bw*bh),new Float32Array(bw*bh),new Float32Array(bw*bh)];
+  const den=new Float32Array(bw*bh);
+  for(let y=0;y<H;y++){ const by=(y/block)|0;
+    for(let x=0;x<W;x++){ const bx=(x/block)|0, bi=by*bw+bx, i=y*W+x, w=weights[i];
+      den[bi]+=w;
+      for(let c=0;c<3;c++) num[c][bi]+=vals[c][i]*w; } }
+  const sigma=Math.max(1.2, (0.06*Math.max(W,H))/block);
+  const denS=DTFX_blur(den,bw,bh,sigma);
+  const numS=num.map(a=>DTFX_blur(a,bw,bh,sigma));
+  const out=[new Float32Array(W*H),new Float32Array(W*H),new Float32Array(W*H)];
+  for(let y=0;y<H;y++){ const fy=(y/block)-0.5, y0=Math.floor(fy), ty=fy-y0;
+    const ya=DTFX_clamp(y0,0,bh-1), yb=DTFX_clamp(y0+1,0,bh-1);
+    for(let x=0;x<W;x++){ const fx=(x/block)-0.5, x0=Math.floor(fx), tx=fx-x0;
+      const xa=DTFX_clamp(x0,0,bw-1), xb=DTFX_clamp(x0+1,0,bw-1);
+      const i00=ya*bw+xa,i10=ya*bw+xb,i01=yb*bw+xa,i11=yb*bw+xb;
+      const w00=(1-tx)*(1-ty),w10=tx*(1-ty),w01=(1-tx)*ty,w11=tx*ty;
+      const d=denS[i00]*w00+denS[i10]*w10+denS[i01]*w01+denS[i11]*w11;
+      const idx=y*W+x;
+      for(let c=0;c<3;c++){
+        const n=numS[c][i00]*w00+numS[c][i10]*w10+numS[c][i01]*w01+numS[c][i11]*w11;
+        out[c][idx]= n/Math.max(d,1e-4);
+      } } }
+  return out;
+}
+
+function DTFX_kmeans(px, k, seeds, iters){
+  // px: array of [r,g,b]
+  const cent=seeds.slice(0,k).map(s=>s.slice());
+  const n=px.length;
+  const lab=new Uint8Array(n);
+  for(let it=0;it<iters;it++){
+    const sum=Array.from({length:k},()=>[0,0,0,0]);
+    for(let i=0;i<n;i++){
+      const p=px[i]; let best=0,bd=1e9;
+      for(let c=0;c<k;c++){ const q=cent[c];
+        const d=(p[0]-q[0])**2+(p[1]-q[1])**2+(p[2]-q[2])**2;
+        if(d<bd){bd=d;best=c;} }
+      lab[i]=best; const s=sum[best]; s[0]+=p[0]; s[1]+=p[1]; s[2]+=p[2]; s[3]++;
+    }
+    for(let c=0;c<k;c++) if(sum[c][3]>0){
+      cent[c][0]=sum[c][0]/sum[c][3]; cent[c][1]=sum[c][1]/sum[c][3]; cent[c][2]=sum[c][2]/sum[c][3];
+    }
+  }
+  return {cent,lab};
+}
+
+function DTFX_erodeOnce(mask,W,H){
+  const out=new Uint8Array(W*H);
+  for(let y=1;y<H-1;y++) for(let x=1;x<W-1;x++){
+    const i=y*W+x;
+    out[i]= (mask[i]&&mask[i-1]&&mask[i+1]&&mask[i-W]&&mask[i+W])?1:0;
+  }
+  return out;
+}
+function DTFX_erode(mask,W,H,n){ let m=mask; for(let i=0;i<n;i++) m=DTFX_erodeOnce(m,W,H); return m; }
+
+// Marching squares on a binary mask -> closed polygons on the pixel grid.
+function DTFX_contours(mask,W,H,minLen){
+  const segs=[]; // [x1,y1,x2,y2] in doubled coords
+  const g=(x,y)=> (x<0||y<0||x>=W||y>=H)?0:mask[y*W+x];
+  for(let y=-1;y<H;y++) for(let x=-1;x<W;x++){
+    const tl=g(x,y), tr=g(x+1,y), br=g(x+1,y+1), bl=g(x,y+1);
+    const idx=tl|(tr<<1)|(br<<2)|(bl<<3);
+    if(idx===0||idx===15) continue;
+    const T=[2*x+1,2*y], R=[2*x+2,2*y+1], B=[2*x+1,2*y+2], L=[2*x,2*y+1];
+    const push=(a,b)=>segs.push([a[0],a[1],b[0],b[1]]);
+    switch(idx){
+      case 1: case 14: push(L,T); break;
+      case 2: case 13: push(T,R); break;
+      case 3: case 12: push(L,R); break;
+      case 4: case 11: push(R,B); break;
+      case 6: case 9:  push(T,B); break;
+      case 7: case 8:  push(L,B); break;
+      case 5: push(L,T); push(R,B); break;
+      case 10: push(T,R); push(B,L); break;
+    }
+  }
+  // stitch
+  const key=(x,y)=> x+','+y;
+  const map=new Map();
+  segs.forEach((s,i)=>{
+    const k1=key(s[0],s[1]), k2=key(s[2],s[3]);
+    if(!map.has(k1)) map.set(k1,[]); map.get(k1).push(i);
+    if(!map.has(k2)) map.set(k2,[]); map.get(k2).push(i);
+  });
+  const used=new Uint8Array(segs.length);
+  const polys=[];
+  for(let i=0;i<segs.length;i++){
+    if(used[i]) continue;
+    const s=segs[i]; used[i]=1;
+    const poly=[[s[0],s[1]],[s[2],s[3]]];
+    let cx=s[2], cy=s[3];
+    for(let guard=0;guard<segs.length+5;guard++){
+      const cand=map.get(key(cx,cy))||[];
+      let next=-1;
+      for(const j of cand){ if(!used[j]){ next=j; break; } }
+      if(next<0) break;
+      used[next]=1;
+      const t=segs[next];
+      const nx = (t[0]===cx&&t[1]===cy)? t[2] : t[0];
+      const ny = (t[0]===cx&&t[1]===cy)? t[3] : t[1];
+      cx=nx; cy=ny;
+      poly.push([cx,cy]);
+      if(cx===poly[0][0]&&cy===poly[0][1]) break;
+    }
+    if(poly.length>=minLen) polys.push(poly);
+  }
+  return polys;
+}
+
+function DTFX_dp(points, eps){
+  if(points.length<3) return points;
+  const out=[points[0]];
+  const stack=[[0,points.length-1]];
+  const keep=new Uint8Array(points.length); keep[0]=1; keep[points.length-1]=1;
+  while(stack.length){
+    const [a,b]=stack.pop();
+    if(b-a<2) continue;
+    const [x1,y1]=points[a],[x2,y2]=points[b];
+    const dx=x2-x1, dy=y2-y1, len=Math.hypot(dx,dy)||1e-9;
+    let best=-1, bd=eps;
+    for(let i=a+1;i<b;i++){
+      const [px,py]=points[i];
+      const d=Math.abs(dy*px-dx*py+x2*y1-y2*x1)/len;
+      if(d>bd){bd=d;best=i;}
+    }
+    if(best>0){ keep[best]=1; stack.push([a,best],[best,b]); }
+  }
+  for(let i=1;i<points.length-1;i++) if(keep[i]) out.push(points[i]);
+  out.push(points[points.length-1]);
+  return out;
+}
+
+
+function DTFX_smoothRing(pts, win){
+  if(win<=1||pts.length<win*2) return pts;
+  const n=pts.length, out=[];
+  for(let i=0;i<n;i++){
+    let sx=0,sy=0;
+    for(let j=-win;j<=win;j++){ const k=(i+j+n*4)%n; sx+=pts[k][0]; sy+=pts[k][1]; }
+    out.push([sx/(win*2+1), sy/(win*2+1)]);
+  }
+  return out;
+}
+function DTFX_catmullPath(pts){
+  const n=pts.length;
+  if(n<3) return '';
+  let d=`M${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)}`;
+  for(let i=0;i<n;i++){
+    const p0=pts[(i-1+n)%n], p1=pts[i], p2=pts[(i+1)%n], p3=pts[(i+2)%n];
+    const c1x=p1[0]+(p2[0]-p0[0])/6, c1y=p1[1]+(p2[1]-p0[1])/6;
+    const c2x=p2[0]-(p3[0]-p1[0])/6, c2y=p2[1]-(p3[1]-p1[1])/6;
+    d+=`C${c1x.toFixed(2)} ${c1y.toFixed(2)} ${c2x.toFixed(2)} ${c2y.toFixed(2)} ${p2[0].toFixed(2)} ${p2[1].toFixed(2)}`;
+  }
+  return d+'Z';
+}
+
+
+// Auto "select subject": returns the ink mask (design pixels) for overlay + brush refinement.
+
+
+function DTFX_autoGarment(mx, sat, W, H){
+  const n=W*H;
+  const bright=new Uint8Array(n);
+  for(let i=0;i<n;i++) bright[i]=(mx[i]>0.55 && sat[i]<0.40)?1:0;
+  const seen=new Uint8Array(n); const stack=[]; let best=null;
+  for(let i=0;i<n;i++){
+    if(!bright[i]||seen[i]) continue;
+    stack.length=0; stack.push(i); seen[i]=1; const pix=[];
+    while(stack.length){
+      const p=stack.pop(); const px=p%W, py=(p-px)/W; pix.push(p);
+      for(const d of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx2=px+d[0], ny2=py+d[1];
+        if(nx2<0||ny2<0||nx2>=W||ny2>=H) continue;
+        const q=ny2*W+nx2;
+        if(bright[q]&&!seen[q]){ seen[q]=1; stack.push(q); }
+      }
+    }
+    if(!best||pix.length>best.length) best=pix;
+  }
+  const g=new Uint8Array(n);
+  if(best) for(const p of best) g[p]=1;
+  const inv=new Uint8Array(n);
+  for(let i=0;i<n;i++) inv[i]=g[i]?0:1;
+  const q=[]; const vis=new Uint8Array(n);
+  for(let x=0;x<W;x++){ for(const y of [0,H-1]){ const i=y*W+x; if(inv[i]&&!vis[i]){vis[i]=1;q.push(i);} } }
+  for(let y=0;y<H;y++){ for(const x of [0,W-1]){ const i=y*W+x; if(inv[i]&&!vis[i]){vis[i]=1;q.push(i);} } }
+  while(q.length){
+    const p=q.pop(); const px=p%W, py=(p-px)/W;
+    for(const d of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx2=px+d[0], ny2=py+d[1];
+      if(nx2<0||ny2<0||nx2>=W||ny2>=H) continue;
+      const j=ny2*W+nx2;
+      if(inv[j]&&!vis[j]){ vis[j]=1; q.push(j); }
+    }
+  }
+  const out=new Uint8Array(n);
+  for(let i=0;i<n;i++) out[i]=(g[i]||!vis[i])?1:0;
+  return out;
+}
+
+function DTFX_filterToMainCluster(mask, W, H, grow, garment){
+  const n=W*H, seen=new Uint8Array(n), comps=[];
+  const stack=[];
+  for(let i=0;i<n;i++){
+    if(!mask[i]||seen[i]) continue;
+    stack.length=0; stack.push(i); seen[i]=1;
+    let minx=1e9,maxx=-1e9,miny=1e9,maxy=-1e9,cnt=0,sx=0,sy=0; const pix=[];
+    while(stack.length){
+      const p=stack.pop(); const px=p%W, py=(p-px)/W;
+      pix.push(p); cnt++; sx+=px; sy+=py;
+      if(px<minx)minx=px; if(px>maxx)maxx=px; if(py<miny)miny=py; if(py>maxy)maxy=py;
+      for(const d of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx2=px+d[0], ny2=py+d[1];
+        if(nx2<0||ny2<0||nx2>=W||ny2>=H) continue;
+        const q=ny2*W+nx2;
+        if(mask[q]&&!seen[q]){ seen[q]=1; stack.push(q); }
+      }
+    }
+    let onGarment=0;
+    if(garment) for(const p of pix) if(garment[p]) onGarment++;
+    if(garment && onGarment/Math.max(1,cnt) < 0.70) continue;
+    comps.push({pix,cnt,cx:sx/cnt,cy:sy/cnt,minx,maxx,miny,maxy});
+  }
+  if(!comps.length) return {mask, bbox:[0,0,W-1,H-1]};
+  comps.sort((a,b)=>b.cnt-a.cnt);
+  const main=comps[0];
+  const bw=main.maxx-main.minx, bh=main.maxy-main.miny;
+  const g=grow===undefined?0.10:grow;
+  const gx0=main.minx-bw*g, gx1=main.maxx+bw*g, gy0=main.miny-bh*g, gy1=main.maxy+bh*g;
+  const out=new Uint8Array(n);
+  let minx=1e9,maxx=-1e9,miny=1e9,maxy=-1e9;
+  for(const c of comps){
+    if(!(c.cx>=gx0&&c.cx<=gx1&&c.cy>=gy0&&c.cy<=gy1)) continue;
+    for(const p of c.pix) out[p]=1;
+    if(c.minx<minx)minx=c.minx; if(c.maxx>maxx)maxx=c.maxx;
+    if(c.miny<miny)miny=c.miny; if(c.maxy>maxy)maxy=c.maxy;
+  }
+  return {mask:out, bbox:[minx,miny,maxx,maxy]};
+}
+
+function DTFX_subjectMask(rgba, W, H, opts={}){
+  const n=W*H;
+  const r=new Float32Array(n), g=new Float32Array(n), b=new Float32Array(n);
+  for(let i=0;i<n;i++){ r[i]=rgba[i*4]/255; g[i]=rgba[i*4+1]/255; b[i]=rgba[i*4+2]/255; }
+  const mx=new Float32Array(n), sat=new Float32Array(n);
+  for(let i=0;i<n;i++){ const M=Math.max(r[i],g[i],b[i]), m=Math.min(r[i],g[i],b[i]);
+    mx[i]=M; sat[i]= M>0?(M-m)/M:0; }
+  const coarse=new Uint8Array(n);
+  for(let i=0;i<n;i++) coarse[i]=((sat[i]>0.25&&mx[i]>0.25)||mx[i]<0.55)?1:0;
+  const w=new Float32Array(n);
+  for(let i=0;i<n;i++) w[i]=coarse[i]?0:1;
+  const ill=DTFX_fieldEstimate([r,g,b],w,W,H,opts.block||8);
+  const fr=new Float32Array(n),fg=new Float32Array(n),fb=new Float32Array(n);
+  for(let i=0;i<n;i++){
+    fr[i]=Math.min(r[i]/Math.max(ill[0][i],1e-3),1.2);
+    fg[i]=Math.min(g[i]/Math.max(ill[1][i],1e-3),1.2);
+    fb[i]=Math.min(b[i]/Math.max(ill[2][i],1e-3),1.2);
+  }
+  const mask=new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    const M=Math.max(fr[i],fg[i],fb[i]), m=Math.min(fr[i],fg[i],fb[i]);
+    const s= M>0?(M-m)/M:0;
+    mask[i]=((s>0.18&&M>0.15)||M<0.55)?1:0;
+  }
+  const sm=new Float32Array(n);
+  for(let y=0;y<H;y++) for(let x=0;x<W;x++){
+    let acc=0,cnt=0;
+    for(let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++){
+      const yy=y+dy,xx=x+dx; if(yy<0||xx<0||yy>=H||xx>=W) continue; acc+=mask[yy*W+xx]; cnt++;
+    }
+    sm[y*W+x]=acc/cnt;
+  }
+  for(let i=0;i<n;i++) mask[i]= sm[i]>0.4?1:0;
+  const seen=new Uint8Array(n), stack=[];
+  for(let i=0;i<n;i++){
+    if(!mask[i]||seen[i]) continue;
+    stack.length=0; stack.push(i); seen[i]=1; const comp=[i];
+    while(stack.length){
+      const p=stack.pop(); const px=p%W, py=(p-px)/W;
+      for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx2=px+dx, ny2=py+dy; if(nx2<0||ny2<0||nx2>=W||ny2>=H) continue;
+        const q=ny2*W+nx2;
+        if(mask[q]&&!seen[q]){ seen[q]=1; stack.push(q); comp.push(q); }
+      }
+    }
+    if(comp.length<6) for(const p of comp) mask[p]=0;
+  }
+  const garment = opts.garment || DTFX_autoGarment(mx, sat, W, H);
+  for(let i=0;i<n;i++) if(!garment[i]) mask[i]=0;
+  const kept=DTFX_filterToMainCluster(mask, W, H, opts.grow, garment);
+  return {mask:kept.mask, w:W, h:H, bbox:kept.bbox, garment};
+}
+
+function DTFX_extract(rgba, W, H, opts={}){
+  const t0=Date.now(); const T={};
+  const n=W*H;
+  const r=new Float32Array(n), g=new Float32Array(n), b=new Float32Array(n);
+  for(let i=0;i<n;i++){ r[i]=rgba[i*4]/255; g[i]=rgba[i*4+1]/255; b[i]=rgba[i*4+2]/255; }
+  const mx=new Float32Array(n), sat=new Float32Array(n);
+  for(let i=0;i<n;i++){ const M=Math.max(r[i],g[i],b[i]), m=Math.min(r[i],g[i],b[i]);
+    mx[i]=M; sat[i]= M>0? (M-m)/M : 0; }
+
+  // 1) coarse ink mask
+  const coarse=new Uint8Array(n);
+  for(let i=0;i<n;i++) coarse[i]= ((sat[i]>0.25&&mx[i]>0.25)||mx[i]<0.55)?1:0;
+  T.coarse=Date.now()-t0;
+
+  // 2) illumination field from non-ink pixels
+  const w=new Float32Array(n);
+  for(let i=0;i<n;i++) w[i]= coarse[i]?0:1;
+  const t1=Date.now();
+  const ill=DTFX_fieldEstimate([r,g,b], w, W, H, opts.block||8);
+  T.illum=Date.now()-t1;
+
+  // 3) flatten
+  const fr=new Float32Array(n), fg=new Float32Array(n), fb=new Float32Array(n);
+  for(let i=0;i<n;i++){
+    fr[i]=Math.min(r[i]/Math.max(ill[0][i],1e-3),1.2);
+    fg[i]=Math.min(g[i]/Math.max(ill[1][i],1e-3),1.2);
+    fb[i]=Math.min(b[i]/Math.max(ill[2][i],1e-3),1.2);
+  }
+  T.flat=Date.now()-t1;
+
+  // 4) final mask on flattened image
+  const t2=Date.now();
+  let mask=new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    const M=Math.max(fr[i],fg[i],fb[i]), m=Math.min(fr[i],fg[i],fb[i]);
+    const s= M>0? (M-m)/M : 0;
+    mask[i]= ((s>0.18&&M>0.15)||M<0.55)?1:0;
+  }
+  // light smooth: 3x3 box then threshold
+  const sm=new Float32Array(n);
+  for(let y=0;y<H;y++) for(let x=0;x<W;x++){
+    let acc=0,cnt=0;
+    for(let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++){
+      const yy=y+dy,xx=x+dx; if(yy<0||xx<0||yy>=H||xx>=W) continue;
+      acc+=mask[yy*W+xx]; cnt++;
+    }
+    sm[y*W+x]=acc/cnt;
+  }
+  for(let i=0;i<n;i++) mask[i]= sm[i]>0.4?1:0;
+  // drop tiny islands (<6 px)
+  const seen=new Uint8Array(n); const stack=[];
+  for(let i=0;i<n;i++){
+    if(!mask[i]||seen[i]) continue;
+    stack.length=0; stack.push(i); seen[i]=1; const comp=[i];
+    while(stack.length){
+      const p=stack.pop(); const px=p%W, py=(p-px)/W;
+      for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx2=px+dx, ny2=py+dy; if(nx2<0||ny2<0||nx2>=W||ny2>=H) continue;
+        const q=ny2*W+nx2;
+        if(mask[q]&&!seen[q]){ seen[q]=1; stack.push(q); comp.push(q); }
+      }
+    }
+    if(comp.length<6) for(const p of comp) mask[p]=0;
+  }
+  let autoBBox=null;
+  if(opts.mask){ for(let i=0;i<n;i++) mask[i]=opts.mask[i]?1:0; }
+  else {
+    const garment = opts.garment || DTFX_autoGarment(mx, sat, W, H);
+    for(let i=0;i<n;i++) if(!garment[i]) mask[i]=0;
+    const kept=DTFX_filterToMainCluster(mask,W,H,opts.grow,garment); mask=kept.mask; autoBBox=kept.bbox;
+  }
+  T.mask=Date.now()-t2;
+
+  // 5) k-means k=3 on masked pixels
+  const t3=Date.now();
+  const idxs=[]; for(let i=0;i<n;i++) if(mask[i]) idxs.push(i);
+  const px=idxs.map(i=>[fr[i],fg[i],fb[i]]);
+  const seeds=opts.seeds||[[0.95,0.45,0.25],[0.06,0.06,0.06],[0.98,0.85,0.80]];
+  const {cent,lab}=DTFX_kmeans(px, seeds.length, seeds, opts.iters||15);
+  T.DTFX_kmeans=Date.now()-t3;
+
+  // 6) assign + per-layer colour from eroded core (median)
+  const t4=Date.now();
+  const label=new Int8Array(n).fill(-1);
+  idxs.forEach((i,j)=>{ label[i]=lab[j]; });
+  const layers=[];
+  for(let c=0;c<seeds.length;c++){
+    const m=new Uint8Array(n);
+    for(const i of idxs) if(label[i]===c) m[i]=1;
+    const core=DTFX_erode(m,W,H,2);
+    let use=core; let cnt=0; for(let i=0;i<n;i++) cnt+=core[i];
+    if(cnt<200) use=m;
+    const cr=[],cg=[],cb=[];
+    for(let i=0;i<n;i++) if(use[i]){ cr.push(fr[i]); cg.push(fg[i]); cb.push(fb[i]); }
+    const med=a=>{ if(!a.length) return 0; a.sort((p,q)=>p-q); return a[a.length>>1]; };
+    const col=[med(cr),med(cg),med(cb)];
+    // trace on downscaled mask
+    const scale=Math.min(1, (opts.traceMax||700)/Math.max(W,H));
+    let tw=Math.max(8,Math.round(W*scale)), th=Math.max(8,Math.round(H*scale));
+    const small=new Uint8Array(tw*th);
+    for(let y=0;y<th;y++) for(let x=0;x<tw;x++){
+      const sx=Math.min(W-1,Math.floor(x/scale)), sy=Math.min(H-1,Math.floor(y/scale));
+      small[y*tw+x]=m[sy*W+sx];
+    }
+    const polys=DTFX_contours(small,tw,th,8);
+    const inv=1/scale;
+    const paths=polys.map(p=>{
+      let ring=p;
+      if(ring.length>2 && ring[0][0]===ring[ring.length-1][0] && ring[0][1]===ring[ring.length-1][1]) ring=ring.slice(0,-1);
+      if(ring.length<3) return [];
+      // rotate to the point farthest from the ring centroid so DP has a real chord
+      let cx=0,cy=0; for(const [x,y] of ring){cx+=x;cy+=y;} cx/=ring.length; cy/=ring.length;
+      let far=0,fd=-1;
+      for(let i=0;i<ring.length;i++){ const d=(ring[i][0]-cx)**2+(ring[i][1]-cy)**2; if(d>fd){fd=d;far=i;} }
+      const rot=ring.slice(far).concat(ring.slice(0,far));
+      const sm=DTFX_smoothRing(rot, opts.smoothWin===undefined?2:opts.smoothWin);
+      const simp=DTFX_dp(sm, opts.dpEps===undefined?1.1:opts.dpEps);
+      const scaled=simp.map(([x,y])=>[ (x/2)*inv, (y/2)*inv ]);
+      return scaled.length>=3? scaled : [];
+    });
+    layers.push({color:col.map(v=>DTFX_clamp(v,0,1)), paths, area:cnt});
+  }
+  T.total=Date.now()-t0;
+  return {layers, bbox:autoBBox, stats:{...T, maskFrac: idxs.length/n, px: idxs.length}};
+}
+
+function DTFX_layersToSVG(layers, W, H, opts={}){
+  const parts=[];
+  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
+  for(const L of layers){
+    const hex='#'+L.color.map(v=>Math.round(DTFX_clamp(v,0,1)*255).toString(16).padStart(2,'0')).join('');
+    let d='';
+    for(const p of L.paths){
+      if(p.length<3) continue;
+      d+=DTFX_catmullPath(p);
+    }
+    parts.push(`<path fill="${hex}" fill-rule="evenodd" d="${d}"/>`);
+  }
+  parts.push('</svg>');
+  return parts.join('\n');
+}
+
+
+  /* ---- select subject: the automatic mask over the design, editable by finger.
+     Everything downstream (extract, frame, film, export) uses this same mask. ---- */
+  let subjBrush = 24, subjMode = "add", subjRAF = 0, subjPainting = false;
+
+  function paintSubject() {
+    const c = $("subjCanvas");
+    if (!c || !state.img || !state.subject) return;
+    const W = state.subject.w, H = state.subject.h;
+    const hostW = (c.parentElement && c.parentElement.clientWidth) || 340;
+    const dw = Math.min(760, Math.max(280, Math.round(hostW * 2))), dh = Math.round(dw * H / W);
+    if (c.width !== dw || c.height !== dh) { c.width = dw; c.height = dh; }
+    const g = ctx(c);
+    g.clearRect(0, 0, dw, dh);
+    g.drawImage(state.img, 0, 0, dw, dh);
+    const m = state.subject.mask;
+    const off = cv(W, H), og = ctx(off);
+    const im = og.createImageData(W, H), d = im.data;
+    for (let p = 0; p < W * H; p++) if (m[p]) { d[p * 4] = 255; d[p * 4 + 1] = 120; d[p * 4 + 2] = 0; d[p * 4 + 3] = 105; }
+    og.putImageData(im, 0, 0);
+    g.drawImage(off, 0, 0, dw, dh);
+    const edge = cv(W, H), eg = ctx(edge);
+    const eim = eg.createImageData(W, H), ed = eim.data;
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const p = y * W + x;
+      if (!m[p] || (m[p - 1] && m[p + 1] && m[p - W] && m[p + W])) continue;
+      ed[p * 4] = 25; ed[p * 4 + 1] = 25; ed[p * 4 + 2] = 25; ed[p * 4 + 3] = 230;
+    }
+    eg.putImageData(eim, 0, 0);
+    g.drawImage(edge, 0, 0, dw, dh);
+  }
+
+  function subjStamp(clientX, clientY) {
+    const c = $("subjCanvas");
+    if (!c || !state.subject) return;
+    const r = c.getBoundingClientRect();
+    const W = state.subject.w, H = state.subject.h;
+    const x = (clientX - r.left) / Math.max(1, r.width) * W;
+    const y = (clientY - r.top) / Math.max(1, r.height) * H;
+    const rad = Math.max(2, subjBrush / 2), m = state.subject.mask;
+    for (let yy = Math.max(0, Math.floor(y - rad)); yy <= Math.min(H - 1, Math.ceil(y + rad)); yy++)
+      for (let xx = Math.max(0, Math.floor(x - rad)); xx <= Math.min(W - 1, Math.ceil(x + rad)); xx++)
+        if ((xx - x) * (xx - x) + (yy - y) * (yy - y) <= rad * rad) m[yy * W + xx] = subjMode === "add" ? 1 : 0;
+    if (!subjRAF) subjRAF = requestAnimationFrame(() => { subjRAF = 0; paintSubject(); });
+  }
+
+  function subjectUI() {
+    const host = $("workBody");
+    if (!host || !state.subject) return;
+    if (!$("subjBox")) {
+      const box = document.createElement("div");
+      box.id = "subjBox";
+      box.style.cssText = "margin-top:12px;border-top:1px solid var(--line);padding-top:10px";
+      box.innerHTML = '<label class="f">التحديد التلقائي للتصميم — عدّله بالفرشاة لو محتاج</label>'
+        + '<div style="position:relative;border-radius:10px;overflow:hidden;border:1px solid var(--line)">'
+        + '<canvas id="subjCanvas" style="width:100%;display:block;touch-action:none"></canvas></div>'
+        + '<div class="row" style="margin-top:8px">'
+        + '<button class="ghost small" id="btnBrushAdd" style="flex:1">زوّد</button>'
+        + '<button class="ghost small" id="btnBrushDel" style="flex:1">اشيل</button></div>'
+        + '<label class="f" style="margin-top:8px">حجم الفرشاة: <b id="brushVal">24</b> بكسل</label>'
+        + '<input type="range" id="brushSize" min="6" max="90" value="24" style="width:100%">'
+        + '<div class="row" style="margin-top:8px">'
+        + '<button class="ghost small" id="btnSubjReset" style="flex:1">تحديد تلقائي من جديد</button>'
+        + '<button class="primary" id="btnReExtract" style="flex:1">أعد الاستخراج</button></div>';
+      host.appendChild(box);
+      const c = $("subjCanvas");
+      c.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        subjPainting = true;
+        try { c.setPointerCapture(e.pointerId); } catch (_) {}
+        subjStamp(e.clientX, e.clientY);
+      });
+      c.addEventListener("pointermove", (e) => { if (subjPainting) { e.preventDefault(); subjStamp(e.clientX, e.clientY); } });
+      c.addEventListener("pointerup", () => { subjPainting = false; });
+      c.addEventListener("pointercancel", () => { subjPainting = false; });
+      const mark = () => {
+        $("btnBrushAdd").style.background = subjMode === "add" ? "#141414" : "";
+        $("btnBrushAdd").style.color = subjMode === "add" ? "#fff" : "";
+        $("btnBrushDel").style.background = subjMode === "del" ? "#141414" : "";
+        $("btnBrushDel").style.color = subjMode === "del" ? "#fff" : "";
+      };
+      $("btnBrushAdd").onclick = () => { subjMode = "add"; mark(); };
+      $("btnBrushDel").onclick = () => { subjMode = "del"; mark(); };
+      $("brushSize").oninput = (e) => { subjBrush = +e.target.value; $("brushVal").textContent = subjBrush; };
+      $("btnSubjReset").onclick = () => { if (state.subjectAuto) { state.subject.mask.set(state.subjectAuto); paintSubject(); } };
+      $("btnReExtract").onclick = () => { extractV2(); };
+      mark();
+    }
+    paintSubject();
+  }
+
+  window.__DTFXextract = DTFX_extract;
+  window.__DTFXsubject = DTFX_subjectMask;
+
+  async function extractV2() {
+    /* the photo goes in whole: the module finds the print itself, and the frame
+       comes out of the result. No pre-crop anywhere. */
+    const im = state.imgOrig || state.imgFull || state.img;
+    if (!im) return;
+    const W = im.width, H = im.height;
+    state.subjectSrc = im;
+    const c = cv(W, H), g = ctx(c);
+    g.drawImage(im, 0, 0);
+    const id = g.getImageData(0, 0, W, H);
+    if (!state.subject || state.subject.w !== W || state.subject.h !== H) {
+      state.subject = DTFX_subjectMask(id.data, W, H, {});
+      state.subjectAuto = new Uint8Array(state.subject.mask);
+    }
+    const t0 = performance.now();
+    const res = DTFX_extract(id.data, W, H, { mask: state.subject.mask });
+    state.extractMs = Math.round(performance.now() - t0);
+    state.extractStats = res.stats;
+    if (!res.layers || !res.layers.length) { await runExtract(22, 0); return; }
+    const layers = res.layers.map((L, i) => {
+      const one = DTFX_layersToSVG([L], W, H);
+      const m = one.match(/d="([^"]*)"/);
+      return { id: "L" + i, color: L.color.map((v) => Math.round(Math.max(0, Math.min(1, v)) * 255)), on: true, share: L.area / (W * H), d: m ? m[1] : "" };
+    }).filter((L) => L.d);
+    if (!layers.length) { await runExtract(22, 0); return; }
+    const union = new Uint8Array(W * H);
+    for (const L of layers) {
+      const mc = cv(W, H), mg = ctx(mc);
+      mg.fillStyle = "#000";
+      mg.fill(new Path2D(L.d));
+      const md = mg.getImageData(0, 0, W, H).data;
+      const mask = new Uint8Array(W * H);
+      for (let p = 0; p < W * H; p++) if (md[p * 4 + 3] > 40) { mask[p] = 1; union[p] = 1; }
+      L.mask = mask;
+    }
+    state.layers = layers;
+    state.layerW = W; state.layerH = H;
+    state.union = union;
+    state.mask = { mask: union, w: W, h: H, holes: null };
+    /* the frame is the selection's own bbox grown by a visible margin, never smaller */
+    let bx0 = 0, by0 = 0, bx1 = W - 1, by1 = H - 1;
+    const bbSrc = (state.subject && state.subject.bbox) || res.bbox;
+    if (bbSrc && bbSrc.length === 4) { bx0 = bbSrc[0]; by0 = bbSrc[1]; bx1 = bbSrc[2]; by1 = bbSrc[3]; }
+    else { const bb0 = bboxOf(union, W, H); bx0 = bb0.x0; by0 = bb0.y0; bx1 = bb0.x1; by1 = bb0.y1; }
+    const mg = Math.round((state.frameMargin == null ? 5 : state.frameMargin) / 100 * Math.max(bx1 - bx0, by1 - by0));
+    bx0 = Math.max(0, bx0 - mg); by0 = Math.max(0, by0 - mg);
+    bx1 = Math.min(W - 1, bx1 + mg); by1 = Math.min(H - 1, by1 + mg);
+    state.maskBox = [bx0, by0, bx1, by1, W, H];
+    const bb = bboxOf(union, W, H);
+    /* the module's own SVG, untouched, only re-framed to the print box: the app's
+       recompose altered the paths and that is what speckled the letters */
+    let svgOut = DTFX_layersToSVG(res.layers, W, H);
+    svgOut = svgOut.replace(/viewBox="[^"]*"/, 'viewBox="' + bx0 + ' ' + by0 + ' ' + (bx1 - bx0 + 1) + ' ' + (by1 - by0 + 1) + '"')
+                   .replace(/\swidth="[^"]*"/, "").replace(/\sheight="[^"]*"/, "");
+    state.designSvg = svgOut;
+    state.colorCount = layers.length;
+    state.mergeInfo = { tol: 0, raw: layers.length, kept: layers.length, folded: 0, capped: true, speck: 0, module: true };
+    afterLayers();
+    if (window.__paintLayers) window.__paintLayers();
+    if ($("workHint")) {
+      $("workHint").textContent = `اتسحب التصميم كفيكتور في ${state.extractMs} مللي: ${layers.length} ألوان، ${layers.reduce((a, L) => a + (L.d.match(/M/g) || []).length, 0)} مسار.`;
+    }
+    subjectUI();
+  }
 })();
 
 /* ============ invert toggle: dark ink on light ground, or light ink on dark ==== */
@@ -5541,6 +6733,367 @@ $("btnNest").onclick = doNest;
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire);
   else wire();
   setTimeout(wire, 400);
+})();
+
+/* ============ vector output: the design is rebuilt, not copied ============
+   The traced layers are already closed paths, so the print is a vector: it has no
+   resolution of its own, and the 300 DPI PNG is rendered from the vector at the
+   real physical size, whatever the photo's pixel count was. */
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const cv = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+  const ctx = (c) => c.getContext("2d", { willReadFrequently: true });
+
+  function pathStats() {
+    const L = state.layers || [];
+    let paths = 0, smallest = Infinity, biggest = 0, islands = 0;
+    for (const layer of L) {
+      if (!layer.on || !layer.d) continue;
+      const subs = layer.d.split(/(?=M)/).filter((s) => s.trim());
+      for (const s of subs) {
+        const nums = (s.match(/-?\d*\.?\d+/g) || []).map(Number);
+        if (nums.length < 4) continue;
+        let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+        for (let i = 0; i + 1 < nums.length; i += 2) {
+          const x = nums[i], y = nums[i + 1];
+          if (x < x0) x0 = x; if (x > x1) x1 = x;
+          if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+        const area = Math.max(0, (x1 - x0) * (y1 - y0));
+        paths++;
+        if (area < smallest) smallest = area;
+        if (area > biggest) biggest = area;
+        if (area <= 4) islands++;
+      }
+    }
+    return { colors: L.filter((l) => l.on).length, paths, smallest: paths ? +smallest.toFixed(1) : 0, biggest: +biggest.toFixed(0), islands };
+  }
+
+  function physSvg(withUnderbase) {
+    const d = state.design || {};
+    const wCm = d.wCm || 26, hCm = d.hCm || 20;
+    const mb = state.maskBox || [0, 0, 1, 1];
+    const vw = mb[2] - mb[0] + 1, vh = mb[3] - mb[1] + 1;
+    const body = (state.designSvg || "").replace(/^<svg[^>]*>/, "").replace(/<\/svg>$/, "");
+    const ub = withUnderbase
+      ? `<g>${(state.layers || []).filter((l) => l.on).map((l) => `<path fill="#ffffff" fill-rule="evenodd" d="${l.d}" stroke="#ffffff" stroke-width="${((0.7 / 25.4) / (wCm / vw)).toFixed(3)}" stroke-linejoin="round"></path>`).join("")}</g>`
+      : "";
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${wCm.toFixed(2)}cm" height="${hCm.toFixed(2)}cm" viewBox="${mb[0]} ${mb[1]} ${vw} ${vh}">${ub}${body}</svg>`;
+  }
+
+  async function png300() {
+    const d = state.design || {};
+    const wCm = d.wCm || 26, hCm = d.hCm || 20;
+    const W = Math.max(1, Math.round(wCm / 2.54 * 300)), H = Math.max(1, Math.round(hCm / 2.54 * 300));
+    const c = cv(W, H), g = ctx(c);
+    const r = await renderDesign(state.designSvg, W, H, "#fff");
+    g.drawImage(r, 0, 0, W, H);
+    const blob = await new Promise((res) => c.toBlob(res, "image/png"));
+    saveBlob(blob, `design-${wCm.toFixed(1)}x${hCm.toFixed(1)}cm-300dpi.png`);
+    return { W, H, dpi: 300, wCm, hCm };
+  }
+
+  function refresh() {
+    const el = $("vecStats");
+    if (!el || !state.layers) return;
+    const s = pathStats();
+    const d = state.design || {};
+    el.innerHTML = `الألوان: <b>${s.colors}</b> — المسارات المغلقة: <b>${s.paths}</b><br>
+      أصغر مسار: <b>${s.smallest}</b> بكسل² (جزر ≤٤ بكسل: ${s.islands})<br>
+      المقاس: <b>${(d.wCm || 0).toFixed(1)}×${(d.hCm || 0).toFixed(1)} سم</b> — تصدير PNG: <b>${Math.round((d.wCm || 0) / 2.54 * 300)}×${Math.round((d.hCm || 0) / 2.54 * 300)}</b> بكسل = ٣٠٠ DPI`;
+  }
+
+  function ui() {
+    const card = $("c-design");
+    if (!card || $("vecBox") || !state.layers) return;
+    const box = document.createElement("div");
+    box.id = "vecBox";
+    box.style.cssText = "margin-top:12px;border-top:1px solid var(--line);padding-top:10px";
+    box.innerHTML = `<label class="f">التصدير للطبع (فيكتور)</label>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="btnSvg" style="flex:1">نزّل SVG فيكتور</button>
+        <button class="ghost" id="btnPng300" style="flex:1">نزّل PNG ٣٠٠ DPI</button>
+      </div>
+      <label class="check" style="margin-top:8px"><input type="checkbox" id="ubChk"> طبقة white underbase للهودي الغامق</label>
+      <p class="hint" id="vecStats" style="margin-top:8px"></p>`;
+    card.appendChild(box);
+    $("btnSvg").addEventListener("click", () => {
+      const svg = physSvg(!!($("ubChk") && $("ubChk").checked));
+      saveBlob(new Blob([svg], { type: "image/svg+xml" }), `design-${(state.design.wCm).toFixed(1)}x${(state.design.hCm).toFixed(1)}cm.svg`);
+    });
+    $("btnPng300").addEventListener("click", () => { png300(); });
+    refresh();
+  }
+
+  window.__vecStats = pathStats;
+  window.__physSvg = physSvg;
+  window.__png300 = png300;
+  window.__vecRefresh = refresh;
+
+  const boot = () => {
+    ui();
+    setInterval(() => { if (state.layers && !$("vecBox")) ui(); else refresh(); }, 1200);
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
+})();
+
+/* ============ repeat the design on the film ============
+   58 cm film, 0.5 cm between copies, N copies from the user or as many as fill
+   the row, rows added as the film needs. Everything is in real centimetres. */
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const FILM = 58;
+
+  function gap() {
+    const g = parseFloat(($("gap") || {}).value);
+    return isFinite(g) && g >= 0 ? g : 0.5;
+  }
+
+  function maxW() {
+    return +(FILM - gap()).toFixed(1);
+  }
+
+  function ui() {
+    const card = $("c-film");
+    if (!card || $("repBox")) return;
+    const box = document.createElement("div");
+    box.id = "repBox";
+    box.style.cssText = "margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:12px";
+    box.innerHTML = '<label class="f">عدد النسخ على الفيلم</label>'
+      + '<div class="row" style="margin-top:6px;gap:8px">'
+      + '<input id="repN" type="number" min="1" max="60" value="3" style="flex:1;min-height:44px;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:10px;background:#fff">'
+      + '<button class="primary" id="btnRep" style="flex:1;min-height:44px">كرر</button></div>'
+      + '<label class="check" style="margin-top:8px"><input type="checkbox" id="repAuto"> املأ الصف تلقائي على عرض ٥٨ سم</label>'
+      + '<label class="check" style="margin-top:6px"><input type="checkbox" id="cutLine" checked> خط قص على كل نسخة (بيتطبع في الملف)</label>'
+      + '<p class="hint" id="repInfo" style="margin-top:6px"></p>';
+    card.insertBefore(box, card.firstChild);
+    $("btnRep").onclick = () => {
+      const src = state.film[state.film.length - 1];
+      if (!src) { $("repInfo").textContent = "أضف التصميم للفيلم الأول."; return; }
+      const g = gap();
+      if (src.wCm > maxW()) {
+        $("repInfo").textContent = "التصميم عرضه " + src.wCm.toFixed(1) + " سم — أقصى عرض على فيلم ٥٨ سم بمسافة " + g + " سم هو " + maxW() + " سم. صغّر التصميم.";
+        return;
+      }
+      const auto = $("repAuto") && $("repAuto").checked;
+      const fit = Math.max(1, Math.floor((FILM - g) / (src.wCm + g)));
+      const n = auto ? fit : Math.max(1, Math.min(60, parseInt($("repN").value, 10) || 1));
+      const copies = [];
+      for (let i = 0; i < n; i++) copies.push(Object.assign({}, src, { id: src.id + "c" + i }));
+      state.film = copies;
+      if (typeof renderFilm === "function") renderFilm();
+      const rows = Math.ceil(n / fit);
+      $("repInfo").textContent = n + " نسخة — " + fit + " في الصف، " + rows + " صف. المسافة " + g + " سم، وأقصى عرض للتصميم " + maxW() + " سم.";
+      if (typeof doNest === "function") doNest();
+    };
+  }
+
+  const boot = () => { ui(); setInterval(ui, 1200); };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
+})();
+
+/* ============ mockup: background, cut edge, and a print at real resolution ====
+   The garment is cut out with a grown, feathered mask (no white seam at the hem),
+   composited over a background the user picks, and the design is redrawn at 2x on
+   the chest so the letters stay readable at phone size. The film file is untouched. */
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const BGS = [
+    { id: "white", name: "أبيض", css: "#ffffff" },
+    { id: "light", name: "رمادي فاتح", css: "#e9eaec" },
+    { id: "beige", name: "بيج", css: "#e6dcc6" },
+    { id: "black", name: "أسود", css: "#101012" },
+    { id: "studio", name: "تدرّج استوديو", css: "studio" },
+  ];
+  let bg = "light";
+  let lastBBox = null;
+  const ORIG = drawMock;
+  const lumOf = (r, g, b) => 0.299 * r + 0.587 * g + 0.114 * b;
+
+  function paintBg(g, w, h) {
+    const b = BGS.find((x) => x.id === bg) || BGS[1];
+    if (b.css === "studio") {
+      const grd = g.createRadialGradient(w / 2, h * 0.42, Math.min(w, h) * 0.1, w / 2, h * 0.55, Math.max(w, h) * 0.75);
+      grd.addColorStop(0, "#f2f2f2");
+      grd.addColorStop(0.55, "#cfd2d6");
+      grd.addColorStop(1, "#8f959c");
+      g.fillStyle = grd;
+    } else g.fillStyle = b.css;
+    g.fillRect(0, 0, w, h);
+  }
+
+  /* garment alpha: the mask marks the cloth with brightness, so threshold it,
+     grow it 2 px (the hem was showing a white seam) and soften it by 1 px */
+  async function garmentAlpha(w, h, view) {
+    const src = await loadImg(view === "front" ? 'data:image/png;base64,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' : 'data:image/png;base64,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');
+    const c = cv(w, h), g = ctx(c);
+    g.drawImage(src, 0, 0, w, h);
+    const id = g.getImageData(0, 0, w, h), d = id.data;
+    const a = new Uint8Array(w * h);
+    for (let p = 0; p < w * h; p++) a[p] = d[p * 4] > 110 ? 1 : 0;
+    const grow = Math.max(1, Math.round(w / 320));
+    const b1 = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = 0;
+      for (let dy = -grow; dy <= grow && !v; dy++) for (let dx = -grow; dx <= grow; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        if (a[ny * w + nx]) { v = 1; break; }
+      }
+      b1[y * w + x] = v;
+    }
+    const b2 = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let s = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        s += b1[ny * w + nx]; n++;
+      }
+      b2[y * w + x] = Math.round(255 * s / Math.max(1, n));
+    }
+    { let x0 = w, y0 = h, x1 = -1, y1 = -1;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        if (b2[y * w + x] > 40) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      }
+      if (x1 > x0 && y1 > y0) lastBBox = [x0, y0, x1, y1]; }
+    for (let p = 0; p < w * h; p++) {
+      d[p * 4] = d[p * 4 + 1] = d[p * 4 + 2] = 255;
+      d[p * 4 + 3] = b2[p];
+    }
+    g.putImageData(id, 0, 0);
+    return c;
+  }
+
+  function warpD(d, W, H) {
+    if (!W || !H) return d;
+    const cx = W / 2, ampY = H * 0.018, ampX = 0.035;
+    return d.replace(/(-?\d*\.?\d+)[ ,](-?\d*\.?\d+)/g, (m, a, b) => {
+      const x = +a, y = +b, t = (x - cx) / (W / 2);
+      const nx = cx + (x - cx) * (1 - ampX * t * t);
+      return nx.toFixed(2) + " " + (y + ampY * t * t).toFixed(2);
+    });
+  }
+
+  drawMock = async function () {
+    const mb = state.maskBox;
+    const svgOrig = state.designSvg;
+    /* 1) render the garment alone: an empty design means ORIG paints no print */
+    if (svgOrig) state.designSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg>';
+    try { await ORIG(); } finally { state.designSvg = svgOrig; }
+    const base = state.mockCanvas;
+    if (!base || !svgOrig) return;
+    const view = (state.mockBox && state.mockBox.view) || "front";
+    const S = 2;
+    const W = base.width * S, H = base.height * S;
+    const out = cv(W, H), g = ctx(out);
+    paintBg(g, W, H);
+    const mk = await garmentAlpha(W, H, view);
+    const tmp = cv(W, H), tg = ctx(tmp);
+    tg.drawImage(base, 0, 0, W, H);
+    tg.globalCompositeOperation = "destination-in";
+    tg.drawImage(mk, 0, 0);
+    if (bg === "black" || bg === "studio") {
+      g.save();
+      g.shadowColor = "rgba(0,0,0,0.35)";
+      g.shadowBlur = Math.round(W * 0.015);
+      g.drawImage(tmp, 0, 0);
+      g.restore();
+    } else g.drawImage(tmp, 0, 0);
+    /* 2) the print, redrawn at 2x so the letters stay readable */
+    const b = state.mockBox.box;
+    if (window.__noPrint) { state.mockCanvas = out; const el0 = $("mockPreview"); if (el0) el0.src = out.toDataURL("image/jpeg", 0.92); return; }
+    let px = Math.round(b.x * S), py = Math.round(b.y * S), pw = Math.round(b.w * S), ph = Math.round(b.h * S);
+    let svg = svgOrig;
+    if (mb && !window.__noWarp) {
+      const bw = mb[2] - mb[0] + 1, bh = mb[3] - mb[1] + 1;
+      svg = svgOrig.replace(/d="([^"]*)"/g, (m, d) => 'd="' + warpD(d, bw, bh) + '"');
+    }
+    const art = await renderDesign(svg, Math.max(240, pw), Math.max(240, ph));
+    const ad = ctx(art).getImageData(0, 0, art.width, art.height).data;
+    const reg = g.getImageData(px, py, pw, ph), rd = reg.data;
+    let sum = 0;
+    for (let i = 0; i < rd.length; i += 4) sum += lumOf(rd[i], rd[i + 1], rd[i + 2]);
+    const mean = Math.max(1, sum / (rd.length / 4));
+    const sx = art.width / pw, sy = art.height / ph;
+    for (let yy = 0; yy < ph; yy++) {
+      const srcy = Math.min(art.height - 1, (yy * sy) | 0);
+      for (let xx = 0; xx < pw; xx++) {
+        const si = (srcy * art.width + Math.min(art.width - 1, (xx * sx) | 0)) * 4;
+        const a = ad[si + 3] / 255;
+        if (a < 0.03) continue;
+        const di = (yy * pw + xx) * 4;
+        const shade = 1;
+        const k = 1;
+        rd[di] = Math.min(255, ad[si] * k) * a + rd[di] * (1 - a);
+        rd[di + 1] = Math.min(255, ad[si + 1] * k) * a + rd[di + 1] * (1 - a);
+        rd[di + 2] = Math.min(255, ad[si + 2] * k) * a + rd[di + 2] * (1 - a);
+      }
+    }
+    g.putImageData(reg, px, py);
+    /* crop to the garment so the preview has no empty space under it */
+    let src2 = out, ox = 0, oy = 0;
+    if (lastBBox) {
+      const mg = Math.round(W * 0.045);
+      const cx0 = Math.max(0, lastBBox[0] - mg), cy0 = Math.max(0, lastBBox[1] - mg);
+      const cx1 = Math.min(W, lastBBox[2] + mg), cy1 = Math.min(H, lastBBox[3] + mg);
+      const cc = cv(cx1 - cx0, cy1 - cy0);
+      ctx(cc).drawImage(out, cx0, cy0, cx1 - cx0, cy1 - cy0, 0, 0, cx1 - cx0, cy1 - cy0);
+      src2 = cc; ox = cx0; oy = cy0;
+      px -= cx0; py -= cy0;
+    }
+    state.mockCanvas = src2;
+    const el = $("mockPreview");
+    if (el) el.src = src2.toDataURL("image/jpeg", 0.92);
+    /* a 1:1 crop of the chest so the letters are legible on a phone */
+    try {
+      const ZW = src2.width, ZH = src2.height;
+      const zx = Math.max(0, Math.min(ZW - 1, Math.round(px - pw * 0.3)));
+      const zy = Math.max(0, Math.min(ZH - 1, Math.round(py - ph * 0.3)));
+      const zw = Math.max(1, Math.min(ZW - zx, Math.round(pw * 1.6)));
+      const zh = Math.max(1, Math.min(ZH - zy, Math.round(ph * 1.6)));
+      const zc = cv(zw, zh);
+      ctx(zc).drawImage(src2, zx, zy, zw, zh, 0, 0, zw, zh);
+      state.zoomCanvas = zc;
+      const zel = $("zoomPreview");
+      if (zel) zel.src = zc.toDataURL("image/jpeg", 0.92);
+    } catch (e) { window.__zoomErr = String(e && e.message || e); }
+  };
+
+  function ui() {
+    const card = $("c-mock");
+    if (!card || $("bgRow")) return;
+    const box = document.createElement("div");
+    box.id = "bgRow";
+    box.style.cssText = "margin:10px 0 4px";
+    box.innerHTML = '<label class="f">خلفية المعاينة</label><div id="bgSw" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px"></div>';
+    if (!$("zoomPreview")) {
+      const zw = document.createElement("div");
+      zw.style.cssText = "margin:10px 0 0";
+      zw.innerHTML = '<label class="f">تفاصيل الطباعة على الصدر (بالحجم الحقيقي)</label>' +
+        '<img id="zoomPreview" alt="تفاصيل الطباعة" style="width:100%;display:block;margin-top:6px;border-radius:14px;background:#fff">';
+      const prev = $("mockPreview");
+      if (prev && prev.parentNode === card) prev.insertAdjacentElement("afterend", zw);
+      else card.appendChild(zw);
+    }
+    card.appendChild(box);
+    const sw = $("bgSw");
+    sw.innerHTML = BGS.map((b) => `<button data-bg="${b.id}" title="${b.name}" style="width:46px;height:46px;border-radius:12px;border:2px solid ${b.id === bg ? "#141414" : "#d6d2cd"};background:${b.css === "studio" ? "linear-gradient(135deg,#f2f2f2,#8f959c)" : b.css};cursor:pointer"></button>`).join("");
+    sw.querySelectorAll("[data-bg]").forEach((b) => {
+      b.onclick = () => {
+        bg = b.dataset.bg;
+        state.mockBg = bg;
+        sw.querySelectorAll("[data-bg]").forEach((x) => { x.style.border = "2px solid " + (x.dataset.bg === bg ? "#141414" : "#d6d2cd"); });
+        drawMock();
+      };
+    });
+  }
+  window.__mockBg = (v) => { bg = v; state.mockBg = v; return drawMock(); };
+  const boot = () => { ui(); setInterval(ui, 1200); };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+  else boot();
 })();
 
 </script>
