@@ -84,6 +84,8 @@ summary{font-size:14px;color:var(--ink2);cursor:pointer}
   <div class="card hidden" id="c-work">
     <h2><span class="step">2</span> التصميم اتسحب</h2>
     <div id="workBody"></div>
+    <div class="row" style="margin-top:8px"><button class="ghost small" id="btnInvert" style="flex:1">اعكس الحبر والخلفية</button></div>
+    <p class="hint" id="invertHint" style="display:none">عكسنا الحبر والخلفية. لو النتيجة رجعت غلط اضغط تاني.</p>
     <p class="hint" id="workHint"></p>
     <p class="hint" style="color:#2e7d32">الحواف بتتنعّم تلقائيًا بعد السحب (من غير ما الحروف الرفيعة تتقفل أو تختفي)، والملف اللي بيتنزّل للطبع هو النسخة الناعمة.</p>
     <details id="adv">
@@ -2507,7 +2509,7 @@ buildMask = function (im, box, sens, clean) {
   let share = 0;
   for (let p = 0; p < n; p++) { mask[p] = dist[p] > thr ? 1 : 0; share += mask[p]; }
   state._bm = {thr: Math.round(thr), share: +(share / n).toFixed(3), w, h};
-  if (share > n * 0.6) for (let p = 0; p < n; p++) mask[p] = mask[p] ? 0 : 1;
+  if (state.invert) for (let p = 0; p < n; p++) mask[p] = mask[p] ? 0 : 1;
 
   const morph = (m, r, grow) => {
     if (r < 1) return m;
@@ -3606,8 +3608,9 @@ $("btnNest").onclick = doNest;
     const pxPerCm = (G.x1 - G.x0) / 66;
     const w = Math.round(state.design.wCm * pxPerCm);
     const h = Math.round(state.design.hCm * pxPerCm);
-    const cx = (G.x0 + G.x1) / 2;
-    const cy = G.y0 + (view === "front" ? 0.34 : 0.47) * (G.y1 - G.y0);
+    const pos = state.posCm || [0, 0];
+    const cx = (G.x0 + G.x1) / 2 + pos[0] * pxPerCm;
+    const cy = G.y0 + (view === "front" ? 0.34 : 0.47) * (G.y1 - G.y0) + pos[1] * pxPerCm;
     const box = { x: Math.round(cx - w / 2), y: Math.round(cy - h / 2), w, h };
     state.mockBox = { view, box, cm: [state.design.wCm, state.design.hCm], geom: { x0: G.x0, x1: G.x1, y0: G.y0, y1: G.y1 }, pxPerCm };
     await drawPrint(g, box);
@@ -4009,7 +4012,6 @@ $("btnNest").onclick = doNest;
       const sat = mxv ? (mxv - mnv) / mxv : 0;
       const dg = Math.abs(R - garment[0]) + Math.abs(G - garment[1]) + Math.abs(B - garment[2]);
       const dp = Math.abs(R - page[0]) + Math.abs(G - page[1]) + Math.abs(B - page[2]);
-      if (dp < 60) continue;
       /* a fold is the same hue at lower brightness, a print is a different hue */
       const kr = R / Math.max(6, garment[0]), kg = G / Math.max(6, garment[1]), kb = B / Math.max(6, garment[2]);
       const kmax = Math.max(kr, kg, kb), kmin = Math.min(kr, kg, kb);
@@ -4069,7 +4071,11 @@ $("btnNest").onclick = doNest;
       return Math.abs(mr - garment[0]) + Math.abs(mg - garment[1]) + Math.abs(mb - garment[2]) < 110;
     };
     const keep = comps.filter((c2) => {
-      if (c2.cnt < Math.max(3, top.cnt * 0.0002)) return false;
+      if (c2.cnt < 3) return false;
+      const b2 = bb(c2);
+      const thinBar = (b2.x1 - b2.x0) > w * 0.9 && (b2.y1 - b2.y0) < h * 0.05;
+      const tallBar = (b2.y1 - b2.y0) > h * 0.9 && (b2.x1 - b2.x0) < w * 0.05;
+      if (c2.touch && (thinBar || tallBar)) return false;
       if (c2.touch && c2.cnt > allCnt * 0.2) return false;
       if (c2 !== top && !ringIsGarment(c2)) return false;
       return true;
@@ -4572,17 +4578,22 @@ $("btnNest").onclick = doNest;
       if (!box) return [128, 128, 128];
       bx0 = box.x * S; by0 = box.y * S; bx1 = (box.x + box.w) * S; by1 = (box.y + box.h) * S;
     }
-    const pw = bx1 - bx0, ph = by1 - by0;
-    const ox = pw * 0.05, oy = ph * 0.05;
-    const ix0 = bx0 - ox, iy0 = by0 - oy, ix1 = bx1 + ox, iy1 = by1 + oy;
-    const ax = pw * 0.22, ay = ph * 0.22;
-    const ox0 = bx0 - ax, oy0 = by0 - ay, ox1 = bx1 + ax, oy1 = by1 + ay;
+    const pw = Math.max(4, bx1 - bx0), ph = Math.max(4, by1 - by0);
+    /* the background of the design is the band just inside the frame: on a hoodie
+       that is the fabric, on a photo of a print it is the paper. The ring outside
+       is the room the photo was taken in, which is not the background. */
+    const bw2 = Math.max(2, Math.round(Math.min(pw, ph) * 0.10));
     const rs = [], gs = [], bs = [];
-    for (let y = Math.max(0, Math.round(oy0)); y < Math.min(h, Math.round(oy1)); y++) {
-      for (let x = Math.max(0, Math.round(ox0)); x < Math.min(w, Math.round(ox1)); x++) {
-        if (x > ix0 && x < ix1 && y > iy0 && y < iy1) continue;
-        const i = (y * w + x) * 4;
-        rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
+    const take = (x, y) => {
+      if (x < 0 || y < 0 || x >= w || y >= h) return;
+      const i = (y * w + x) * 4;
+      rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
+    };
+    for (let y = Math.round(by0); y < Math.round(by1); y++) {
+      for (let x = Math.round(bx0); x < Math.round(bx1); x++) {
+        const dx = Math.min(x - bx0, bx1 - x), dy = Math.min(y - by0, by1 - y);
+        if (dx > bw2 && dy > bw2) continue;
+        take(x, y);
       }
     }
     if (rs.length < 30) return [128, 128, 128];
@@ -4664,7 +4675,8 @@ $("btnNest").onclick = doNest;
         const dr = r - garment[0], dg = g2 - garment[1], db = b2 - garment[2];
         const near = Math.sqrt(0.9 * dr * dr + 1.1 * dg * dg + 0.9 * db * db) <= 44;
         const fabric = (kmax / Math.max(0.02, kmin)) < 1.45 && kmax < 1.85 && kmax > 0.28 && sat < 0.18;
-        if (near || fabric) continue;
+        if (state.invert) { if (!(near || fabric)) continue; }
+        else if (near || fabric) continue;
       }
       inkIdx.push(p);
     }
@@ -5122,6 +5134,165 @@ $("btnNest").onclick = doNest;
   window.__persp = () => ({ quad: QUAD, sug: SUG, doubt: DOUBT, manual: MANUAL, k: view.k, s: view.s, ox: view.ox, oy: view.oy });
   window.__cropMode = () => CROPMODE;
   window.__shotWarn = () => { const w = $("shotWarn"); return w && !w.classList.contains("hidden") ? w.textContent : ""; };
+})();
+
+/* ============ invert toggle: dark ink on light ground, or light ink on dark ==== */
+(function () {
+  function wire() {
+    const b = $("btnInvert");
+    if (!b || b.dataset.wired) return;
+    b.dataset.wired = "1";
+    b.classList.toggle("primary", !!state.invert);
+    b.onclick = async () => {
+      state.invert = !state.invert;
+      b.classList.toggle("primary", state.invert);
+      const h = $("invertHint");
+      if (h) h.style.display = state.invert ? "block" : "none";
+      if (state.layers && window.__extractLayers) await window.__extractLayers(state.colorCount || 6);
+      else if (typeof runExtract === "function") await runExtract(22, 3);
+    };
+  }
+  const iv = setInterval(() => { if ($("btnInvert")) { wire(); } }, 250);
+  window.__setInvert = (v) => {
+    state.invert = !!v;
+    const b = $("btnInvert");
+    if (b) b.classList.toggle("primary", state.invert);
+    const h = $("invertHint");
+    if (h) h.style.display = state.invert ? "block" : "none";
+  };
+})();
+
+/* ============ manual size + position on the mockup ============ */
+(function () {
+  const area = () => {
+    const a = state.design && state.design.area ? state.design.area : { w: 32, h: 40 };
+    return a;
+  };
+  const capW = () => Math.min(40, area().w);
+  const capH = () => Math.min(40, area().h);
+
+  function build() {
+    const card = $("c-mock");
+    if (!card || $("sizeBox")) return;
+    const box = document.createElement("div");
+    box.id = "sizeBox";
+    box.style.cssText = "margin:10px 0 4px";
+    box.innerHTML = `
+      <label class="f">حجم التصميم: <b id="szVal">—</b></label>
+      <input type="range" id="szSlider" min="20" max="100" step="1" value="100" style="width:100%">
+      <label class="check" style="margin-top:6px"><input type="checkbox" id="lockAsp" checked> حافظ على نسبة الأبعاد</label>
+      <div id="hRow" style="display:none">
+        <label class="f">الطول: <b id="szValH">—</b></label>
+        <input type="range" id="szSliderH" min="20" max="100" step="1" value="100" style="width:100%">
+      </div>
+      <div class="row" style="margin-top:6px"><button class="ghost small" id="btnCenter" style="flex:1">رجّع التصميم للنص</button></div>
+      <p class="hint" id="szWarn" style="display:none;color:#b3261e"></p>`;
+    card.insertBefore(box, card.querySelector(".thumb"));
+    const sl = $("szSlider"), slH = $("szSliderH"), lock = $("lockAsp");
+    sl.oninput = () => applyPct(+sl.value / 100, lock.checked ? null : undefined);
+    if (slH) slH.oninput = () => applyPct(null, +slH.value / 100);
+    lock.onchange = () => {
+      $("hRow").style.display = lock.checked ? "none" : "block";
+      sync();
+    };
+    $("btnCenter").onclick = () => { state.posCm = [0, 0]; drawMock(); };
+    bindDrag();
+  }
+
+  function sync() {
+    if (!state.design) return;
+    const a = area();
+    const sl = $("szSlider"), slH = $("szSliderH");
+    const v = $("szVal"), vh = $("szValH");
+    const w = state.design.wCm, h = state.design.hCm;
+    if (sl) sl.value = Math.max(20, Math.min(100, Math.round((w / a.w) * 100)));
+    if (slH) slH.value = Math.max(20, Math.min(100, Math.round((h / a.h) * 100)));
+    if (v) v.textContent = `${w} × ${h} سم`;
+    if (vh) vh.textContent = `${h} سم`;
+    const warn = $("szWarn");
+    if (warn) {
+      const capped = w >= 39.9 || h >= 39.9;
+      warn.style.display = capped ? "block" : "none";
+      warn.textContent = capped ? "وصلنا للحد الأقصى ٤٠ × ٤٠ سم بتاع المكبس، مش هينفع أكبر من كده." : "";
+    }
+  }
+
+  async function applyPct(pw, ph) {
+    if (!state.design) return;
+    const a = area();
+    const asp = state.design.wCm / state.design.hCm;
+    let w = state.design.wCm, h = state.design.hCm;
+    if (pw != null) {
+      w = a.w * pw;
+      h = w / asp;
+      if (h > a.h) { h = a.h; w = h * asp; }
+    } else if (ph != null) {
+      h = a.h * ph;
+      w = h * asp;
+      if (w > a.w) { w = a.w; h = w / asp; }
+    }
+    w = Math.min(w, capW());
+    h = Math.min(h, capH());
+    w = +w.toFixed(1); h = +h.toFixed(1);
+    const pre = $("preset");
+    if (pre) { pre.value = "custom"; }
+    const cw = $("cw"), ch = $("ch");
+    if (cw && ch) {
+      cw.value = w; ch.value = h;
+      cw.style.display = ""; ch.style.display = "";
+      const row = cw.closest(".row");
+      if (row) row.style.display = "flex";
+    }
+    await updateDesign();
+    clampPos();
+    await drawMock();
+    sync();
+  }
+
+  function clampPos() {
+    if (!state.design) return;
+    const a = area();
+    const mx = Math.max(0, (a.w - state.design.wCm) / 2);
+    const my = Math.max(0, (a.h - state.design.hCm) / 2);
+    const p = state.posCm || [0, 0];
+    state.posCm = [Math.max(-mx, Math.min(mx, p[0])), Math.max(-my, Math.min(my, p[1]))];
+  }
+
+  function bindDrag() {
+    const img = $("mockPreview");
+    if (!img || img.dataset.drag) return;
+    img.dataset.drag = "1";
+    img.style.touchAction = "none";
+    img.style.cursor = "grab";
+    let start = null;
+    img.addEventListener("pointerdown", (e) => {
+      if (!state.mockBox) return;
+      e.preventDefault();
+      try { img.setPointerCapture(e.pointerId); } catch (err) {}
+      const p = state.posCm || [0, 0];
+      start = { x: e.clientX, y: e.clientY, px: p[0], py: p[1] };
+    }, { passive: false });
+    img.addEventListener("pointermove", (e) => {
+      if (!start) return;
+      e.preventDefault();
+      const rect = img.getBoundingClientRect();
+      const scale = img.naturalWidth / Math.max(1, rect.width);
+      const perCm = state.mockBox.pxPerCm || 9;
+      state.posCm = [start.px + ((e.clientX - start.x) * scale) / perCm,
+                     start.py + ((e.clientY - start.y) * scale) / perCm];
+      clampPos();
+      drawMock();
+    }, { passive: false });
+    const end = () => { start = null; };
+    img.addEventListener("pointerup", end);
+    img.addEventListener("pointercancel", end);
+  }
+
+  const iv = setInterval(() => {
+    if ($("c-mock") && state.design) { build(); if ($("sizeBox")) sync(); }
+  }, 400);
+  window.__size = applyPct;
+  window.__pos = (x, y) => { state.posCm = [x, y]; clampPos(); drawMock(); };
 })();
 
 </script>
