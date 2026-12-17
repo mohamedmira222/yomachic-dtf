@@ -145,7 +145,7 @@ summary{font-size:14px;color:var(--ink2);cursor:pointer}
     </div>
     <div class="stats" id="sizeStats"></div>
     <button class="primary" style="margin-top:12px" id="btnAdd">أضف للفيلم</button>
-    <div class="thumb" style="margin-top:12px;background:#111"><img id="designPreview" alt="معاينة التصميم"></div>
+    <div class="thumb" style="margin-top:12px;background:#111"><img id="designPreview" alt="معاينة التصميم" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div>
     <details style="margin-top:14px" id="areasBox">
       <summary style="cursor:pointer;font-size:14px;color:var(--ink2);padding:6px 0">مساحات الطباعة (قابلة للتعديل)</summary>
       <p class="hint">الجدول الرسمي من صفحة المنتج، والمساحات محسوبة منه. أي رقم تعدّله هنا بيتحفظ على الجهاز، وزرار «ارجع لأرقام جدول المقاسات» بيرجّعها للحساب الأصلي.</p>
@@ -160,7 +160,7 @@ summary{font-size:14px;color:var(--ink2);cursor:pointer}
 
   <div class="card hidden" id="c-mock">
     <h2><span class="step">4</span> معاينة على الهودي</h2>
-    <div class="thumb" style="background:#eee"><img id="mockPreview" alt="معاينة على هودي أسود"></div>
+    <div class="thumb" style="background:#eee"><img id="mockPreview" alt="معاينة على هودي أسود" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div>
     <p class="hint" id="mockHint">المعاينة تقديرية على هودي أسود قياسي.</p>
   </div>
 
@@ -5627,7 +5627,7 @@ $("btnNest").onclick = doNest;
     const pct = Math.round(100 * state.union.reduce((a, b) => a + b, 0) / (state.layerW * state.layerH));
     $("workBody").innerHTML = `<div class="pair">
       <figure><div class="thumb"><img src="${state.flat ? state.flat.toDataURL() : ""}"></div><figcaption>بعد الفرد</figcaption></figure>
-      <figure><div class="thumb" style="background:#fff;background-image:linear-gradient(45deg,#e9e9e9 25%,transparent 25%),linear-gradient(-45deg,#e9e9e9 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#e9e9e9 75%),linear-gradient(-45deg,transparent 75%,#e9e9e9 75%);background-size:18px 18px;background-position:0 0,0 9px,9px -9px,-9px 0"><img id="layerPreview"></div><figcaption>التصميم بألوانه</figcaption></figure>
+      <figure><div class="thumb" style="background:#fff;background-image:linear-gradient(45deg,#e9e9e9 25%,transparent 25%),linear-gradient(-45deg,#e9e9e9 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#e9e9e9 75%),linear-gradient(-45deg,transparent 75%,#e9e9e9 75%);background-size:18px 18px;background-position:0 0,0 9px,9px -9px,-9px 0"><img id="layerPreview" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div><figcaption>التصميم بألوانه</figcaption></figure>
     </div>`;
     $("workHint").textContent = `اتسحب ${pct}% من مساحة المنطقة كحبر، و${state.layers.filter((l) => l.on).length} طبقة لون.`;
     $("c-work").classList.remove("hidden");
@@ -6977,14 +6977,29 @@ function DTFX_layersToSVG(layers, W, H, opts={}){
     });
   }
 
-  drawMock = async function () {
+  function hideZoom() {
+    const w = $("zoomWrap"); if (w) w.style.display = "none";
+    const h = $("zoomHolder"); if (h) h.innerHTML = "";
+    state.zoomCanvas = null;
+  }
+
+  function showZoom(zc) {
+    const w = $("zoomWrap"), h = $("zoomHolder");
+    if (!w || !h || !zc) return;
+    let im = $("zoomPreview");
+    if (!im) {
+      im = document.createElement("img");
+      im.id = "zoomPreview";
+      im.alt = "تفاصيل الطباعة";
+      im.style.cssText = "width:100%;display:block;margin-top:6px;border-radius:14px;background:#fff";
+      h.appendChild(im);
+    }
+    im.src = zc.toDataURL("image/jpeg", 0.92);
+    w.style.display = "block";
+  }
+
+  async function paintMock(base, svgOrig, useWarp) {
     const mb = state.maskBox;
-    const svgOrig = state.designSvg;
-    /* 1) render the garment alone: an empty design means ORIG paints no print */
-    if (svgOrig) state.designSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg>';
-    try { await ORIG(); } finally { state.designSvg = svgOrig; }
-    const base = state.mockCanvas;
-    if (!base || !svgOrig) return;
     const view = (state.mockBox && state.mockBox.view) || "front";
     const S = 2;
     const W = base.width * S, H = base.height * S;
@@ -7002,21 +7017,20 @@ function DTFX_layersToSVG(layers, W, H, opts={}){
       g.drawImage(tmp, 0, 0);
       g.restore();
     } else g.drawImage(tmp, 0, 0);
-    /* 2) the print, redrawn at 2x so the letters stay readable */
     const b = state.mockBox.box;
-    if (window.__noPrint) { state.mockCanvas = out; const el0 = $("mockPreview"); if (el0) el0.src = out.toDataURL("image/jpeg", 0.92); return; }
     let px = Math.round(b.x * S), py = Math.round(b.y * S), pw = Math.round(b.w * S), ph = Math.round(b.h * S);
-    let svg = svgOrig;
-    if (mb && !window.__noWarp) {
-      const bw = mb[2] - mb[0] + 1, bh = mb[3] - mb[1] + 1;
-      svg = svgOrig.replace(/d="([^"]*)"/g, (m, d) => 'd="' + warpD(d, bw, bh) + '"');
-    }
-    const art = await renderDesign(svg, Math.max(240, pw), Math.max(240, ph));
+    /* the artwork is drawn exactly as extracted: rewriting path data to fake
+       cloth curvature could produce an unrenderable path, so it stays verbatim */
+    const svg = svgOrig;
+    /* never let a heavy design hold the preview hostage: the 1x print ORIG
+       already drew stays if this pass cannot finish in time */
+    const art = await Promise.race([
+      renderDesign(svg, Math.max(240, pw), Math.max(240, ph), state.design && state.design.color),
+      new Promise((r) => setTimeout(() => r(null), 2600)),
+    ]);
+    if (!art || !art.width) throw new Error("design render timed out");
     const ad = ctx(art).getImageData(0, 0, art.width, art.height).data;
     const reg = g.getImageData(px, py, pw, ph), rd = reg.data;
-    let sum = 0;
-    for (let i = 0; i < rd.length; i += 4) sum += lumOf(rd[i], rd[i + 1], rd[i + 2]);
-    const mean = Math.max(1, sum / (rd.length / 4));
     const sx = art.width / pw, sy = art.height / ph;
     for (let yy = 0; yy < ph; yy++) {
       const srcy = Math.min(art.height - 1, (yy * sy) | 0);
@@ -7025,59 +7039,114 @@ function DTFX_layersToSVG(layers, W, H, opts={}){
         const a = ad[si + 3] / 255;
         if (a < 0.03) continue;
         const di = (yy * pw + xx) * 4;
-        const shade = 1;
-        const k = 1;
-        rd[di] = Math.min(255, ad[si] * k) * a + rd[di] * (1 - a);
-        rd[di + 1] = Math.min(255, ad[si + 1] * k) * a + rd[di + 1] * (1 - a);
-        rd[di + 2] = Math.min(255, ad[si + 2] * k) * a + rd[di + 2] * (1 - a);
+        rd[di] = ad[si] * a + rd[di] * (1 - a);
+        rd[di + 1] = ad[si + 1] * a + rd[di + 1] * (1 - a);
+        rd[di + 2] = ad[si + 2] * a + rd[di + 2] * (1 - a);
       }
     }
     g.putImageData(reg, px, py);
     /* crop to the garment so the preview has no empty space under it */
-    let src2 = out, ox = 0, oy = 0;
+    let src2 = out;
+    const lastOffset = [0, 0];
     if (lastBBox) {
       const mg = Math.round(W * 0.045);
       const cx0 = Math.max(0, lastBBox[0] - mg), cy0 = Math.max(0, lastBBox[1] - mg);
       const cx1 = Math.min(W, lastBBox[2] + mg), cy1 = Math.min(H, lastBBox[3] + mg);
-      const cc = cv(cx1 - cx0, cy1 - cy0);
-      ctx(cc).drawImage(out, cx0, cy0, cx1 - cx0, cy1 - cy0, 0, 0, cx1 - cx0, cy1 - cy0);
-      src2 = cc; ox = cx0; oy = cy0;
-      px -= cx0; py -= cy0;
+      if (cx1 > cx0 && cy1 > cy0) {
+        const cc = cv(cx1 - cx0, cy1 - cy0);
+        ctx(cc).drawImage(out, cx0, cy0, cx1 - cx0, cy1 - cy0, 0, 0, cx1 - cx0, cy1 - cy0);
+        src2 = cc;
+        lastOffset[0] = cx0; lastOffset[1] = cy0;
+        px -= cx0; py -= cy0;
+      }
     }
     state.mockCanvas = src2;
+    state.mockGeom = { base: [base.width, base.height], shown: [src2.width, src2.height], offset: [lastOffset[0], lastOffset[1]] };
     const el = $("mockPreview");
     if (el) el.src = src2.toDataURL("image/jpeg", 0.92);
-    /* a 1:1 crop of the chest so the letters are legible on a phone */
+    /* the 1:1 chest crop, only built when it can actually be drawn */
+    const ZW = src2.width, ZH = src2.height;
+    const zx = Math.max(0, Math.min(ZW - 1, Math.round(px - pw * 0.3)));
+    const zy = Math.max(0, Math.min(ZH - 1, Math.round(py - ph * 0.3)));
+    const zw = Math.max(1, Math.min(ZW - zx, Math.round(pw * 1.6)));
+    const zh = Math.max(1, Math.min(ZH - zy, Math.round(ph * 1.6)));
+    if (zw < 8 || zh < 8) { hideZoom(); return; }
+    const zc = cv(zw, zh);
+    ctx(zc).drawImage(src2, zx, zy, zw, zh, 0, 0, zw, zh);
+    state.zoomCanvas = zc;
+    showZoom(zc);
+    window.__dbg.stage = "zoom-done";
+  }
+
+  let lastFallbackSrc = "";
+  /* any renderer may draw the mock; this makes the detail panel fill for all of
+     them, using the print box the mock itself reported */
+  async function zoomFallback() {
+    if (state.zoomCanvas) return;
+    const img = $("mockPreview");
+    if (!img || !state.mockBox || !state.mockBox.box) return;
+    const src = img.getAttribute("src") || "";
+    if (src.indexOf("data:image") !== 0 || src === lastFallbackSrc) return;
+    lastFallbackSrc = src;
     try {
-      const ZW = src2.width, ZH = src2.height;
-      const zx = Math.max(0, Math.min(ZW - 1, Math.round(px - pw * 0.3)));
-      const zy = Math.max(0, Math.min(ZH - 1, Math.round(py - ph * 0.3)));
-      const zw = Math.max(1, Math.min(ZW - zx, Math.round(pw * 1.6)));
-      const zh = Math.max(1, Math.min(ZH - zy, Math.round(ph * 1.6)));
+      const im = await loadImg(src);
+      const b = state.mockBox.box;
+      const g = state.mockGeom;
+      const k = g && g.base && g.shown ? g.shown[0] / g.base[0] : 1;
+      const ox = g && g.offset ? g.offset[0] : 0, oy = g && g.offset ? g.offset[1] : 0;
+      const px = Math.round(b.x * k) - ox, py = Math.round(b.y * k) - oy;
+      const pw = Math.round(b.w * k), ph = Math.round(b.h * k);
+      const zx = Math.max(0, Math.min(im.width - 1, Math.round(px - pw * 0.3)));
+      const zy = Math.max(0, Math.min(im.height - 1, Math.round(py - ph * 0.3)));
+      const zw = Math.max(1, Math.min(im.width - zx, Math.round(pw * 1.6)));
+      const zh = Math.max(1, Math.min(im.height - zy, Math.round(ph * 1.6)));
+      if (zw < 8 || zh < 8) return;
       const zc = cv(zw, zh);
-      ctx(zc).drawImage(src2, zx, zy, zw, zh, 0, 0, zw, zh);
+      ctx(zc).drawImage(im, zx, zy, zw, zh, 0, 0, zw, zh);
       state.zoomCanvas = zc;
-      const zel = $("zoomPreview");
-      if (zel) zel.src = zc.toDataURL("image/jpeg", 0.92);
-    } catch (e) { window.__zoomErr = String(e && e.message || e); }
+      showZoom(zc);
+    } catch (e) { window.__zoomErr = String((e && e.message) || e); }
+  }
+
+  drawMock = async function () {
+    window.__dbg = { stage: "enter" };
+    const svgOrig = state.designSvg;
+    if (!svgOrig) { hideZoom(); return ORIG(); }
+    /* ORIG draws the print at 1x, so the mock is never left without one; the
+       2x pass below repaints that same box crisply on top */
+    await ORIG();
+    window.__dbg.stage = "orig-done";
+    const base = state.mockCanvas;
+    if (!base) { hideZoom(); return; }
+    if (window.__noPrint) { hideZoom(); return; }
+    window.__dbg.stage = "paint";
+    try { await paintMock(base, svgOrig, true); }
+    catch (e1) {
+      window.__mockErr = String((e1 && e1.stack) || e1);
+      try { await paintMock(base, svgOrig, false); }
+      catch (e2) { window.__mockErr2 = String((e2 && e2.stack) || e2); hideZoom(); }
+    }
   };
 
   function ui() {
     const card = $("c-mock");
     if (!card || $("bgRow")) return;
+    /* the detail panel is only a frame; the image is created when a crop is
+       actually drawn, so no empty or broken image is ever on screen */
+    if (!$("zoomWrap")) {
+      const zw = document.createElement("div");
+      zw.id = "zoomWrap";
+      zw.style.cssText = "margin:10px 0 0;display:none";
+      zw.innerHTML = '<label class="f">تفاصيل الطباعة على الصدر (بالحجم الحقيقي)</label><div id="zoomHolder"></div>';
+      const prev = $("mockPreview");
+      const anchor = prev && prev.closest ? prev.closest(".thumb") : null;
+      if (anchor && anchor.parentNode) anchor.insertAdjacentElement("afterend", zw);
+      else card.insertBefore(zw, card.firstChild);
+    }
     const box = document.createElement("div");
     box.id = "bgRow";
     box.style.cssText = "margin:10px 0 4px";
     box.innerHTML = '<label class="f">خلفية المعاينة</label><div id="bgSw" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px"></div>';
-    if (!$("zoomPreview")) {
-      const zw = document.createElement("div");
-      zw.style.cssText = "margin:10px 0 0";
-      zw.innerHTML = '<label class="f">تفاصيل الطباعة على الصدر (بالحجم الحقيقي)</label>' +
-        '<img id="zoomPreview" alt="تفاصيل الطباعة" style="width:100%;display:block;margin-top:6px;border-radius:14px;background:#fff">';
-      const prev = $("mockPreview");
-      if (prev && prev.parentNode === card) prev.insertAdjacentElement("afterend", zw);
-      else card.appendChild(zw);
-    }
     card.appendChild(box);
     const sw = $("bgSw");
     sw.innerHTML = BGS.map((b) => `<button data-bg="${b.id}" title="${b.name}" style="width:46px;height:46px;border-radius:12px;border:2px solid ${b.id === bg ? "#141414" : "#d6d2cd"};background:${b.css === "studio" ? "linear-gradient(135deg,#f2f2f2,#8f959c)" : b.css};cursor:pointer"></button>`).join("");
@@ -7091,7 +7160,7 @@ function DTFX_layersToSVG(layers, W, H, opts={}){
     });
   }
   window.__mockBg = (v) => { bg = v; state.mockBg = v; return drawMock(); };
-  const boot = () => { ui(); setInterval(ui, 1200); };
+  const boot = () => { ui(); zoomFallback(); setInterval(() => { ui(); zoomFallback(); }, 1200); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();
 })();
